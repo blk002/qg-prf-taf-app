@@ -173,6 +173,8 @@ function mainExerciseIds(templateId: string, exercises: ExerciseTemplate[]): str
       return [bar, 'abdominal_prf'];
     case 'forca_barra_volume':
       return [bar, 'abdominal_ritmo'];
+    case 'fort_corrida':
+      return ['agachamento_forca', 'terra_romeno'];
     default:
       return exercises.slice(0, 2).map((e) => e.id);
   }

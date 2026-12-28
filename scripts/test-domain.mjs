@@ -270,6 +270,111 @@ try {
     }
   });
 
+  // Agenda x recuperação
+  const DAYS = ['seg', 'ter', 'qua', 'qui', 'sex', 'sab', 'dom'];
+  const session = (dateIso, templateId, id = 1) => ({
+    id, templateId, title: templateId, dateIso,
+    exercises: (templates.find((t) => t.id === templateId)?.exercises ?? []).map((e) => ({ exerciseId: e.id, sets: [{ setNumber: 1, weightKg: 0, repsOrSeconds: 5 }] })),
+  });
+  const kinds = (w) => w.map((s) => (s.type === 'FORCA_BARRA' ? 'B' : ['FORT_CORRIDA', 'ESPECIFICO_TAF'].includes(s.type) ? 'P' : s.linkedRunId ? 'c' : '-')).join('');
+
+  await test('semana padrão: barra separada, pernas longe dos tiros e uma folga', () => {
+    const at = (split, iso) => kinds(planner.buildWeeklyPlan(split, plan, [], templates, D(iso)));
+    assert.equal(at('SEG_QUA_SEX', '2026-11-23'), 'cBcBc-P');
+    assert.equal(at('TER_QUI_SAB', '2026-11-23'), 'PcBcBc-');
+    assert.equal(at('TER_QUI_DOM', '2026-11-23'), 'PcBcB-c');
+  });
+
+  // Q1 e Q2 feitas: sexta tem tiro.
+  const twoRuns = done(done(plan, 'II-7-Q1', '2026-11-23'), 'II-7-Q2', '2026-11-25');
+  await test('barra feita fora do dia empurra a próxima', () => {
+    // Quarta é dia de corrida; barra feita nela impede barra na quinta.
+    const w = byDay(planner.buildWeeklyPlan('SEG_QUA_SEX', twoRuns, [], templates, D('2026-11-26'), null, { sessions: [session('2026-11-25', 'forca_barra_core')] }));
+    assert.equal(w.qui.type, 'DESCANSO');
+    assert.match(w.qui.coachReason, /48 horas/);
+    assert.equal(w.sab.linkedTemplateId, 'forca_barra_volume');
+    assert.equal(w.dom.type, 'FORT_CORRIDA');
+    // Simulado com barra no domingo também conta.
+    const s = byDay(planner.buildWeeklyPlan('TER_QUI_SAB', plan, [sim(1, '22/11/2026')], templates, D('2026-11-23')));
+    assert.notEqual(s.seg.type, 'FORCA_BARRA');
+  });
+
+  await test('treino de força perdido é remarcado e o feito aparece no dia', () => {
+    const lost = byDay(planner.buildWeeklyPlan('SEG_QUA_SEX', twoRuns, [], templates, D('2026-11-26')));
+    assert.equal(lost.ter.title, 'Força não registrada');
+    assert.equal(lost.qui.linkedTemplateId, 'forca_barra_core');
+    assert.equal(lost.sab.linkedTemplateId, 'forca_barra_volume');
+    const ok = byDay(planner.buildWeeklyPlan('SEG_QUA_SEX', twoRuns, [], templates, D('2026-11-26'), null, { sessions: [session('2026-11-24', 'forca_barra_core')] }));
+    assert.equal(ok.ter.linkedTemplateId, 'forca_barra_core');
+    assert.equal(ok.qui.linkedTemplateId, 'forca_barra_volume');
+    const marked = byDay(planner.buildWeeklyPlan('SEG_QUA_SEX', done(plan, 'II-7-Q1', '2026-11-23'), [], templates, D('2026-11-24'), null, { markedDone: '2026-11-24' }));
+    assert.equal(marked.ter.linkedTemplateId, 'forca_barra_core');
+    assert.equal(marked.qui.linkedTemplateId, 'forca_barra_volume');
+  });
+
+  await test('18 semanas simuladas dia a dia: nunca barra seguida nem pernas perto de tiro', () => {
+    let seed = 7;
+    const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+    let full = 0;
+    let total = 0;
+    for (const split of ['SEG_QUA_SEX', 'TER_QUI_SAB', 'TER_QUI_DOM'])
+      for (const chance of [1, 0.8, 0.5]) {
+        let runs = plan;
+        const sessions = [];
+        for (let day = 0; day < 18 * 7; day++) {
+          const date = new Date(2026, 10, 23 + day, 10);
+          const iso = planner.formatLocalIsoDate(date);
+          const w = planner.buildWeeklyPlan(split, runs, [], templates, date, null, { sessions });
+          const label = `${split} ${chance} ${iso} ${kinds(w)}`;
+          const monday = planner.addDaysIso(iso, -(day % 7));
+          const bars = new Set(sessions.filter((s) => s.exercises.some((e) => e.exerciseId.startsWith('barra_'))).map((s) => s.dateIso));
+          w.forEach((slot, i) => {
+            const slotIso = planner.addDaysIso(monday, i);
+            if (slotIso < iso) return;
+            if (slot.type === 'FORCA_BARRA' && !bars.has(slotIso)) {
+              for (const b of bars) assert.ok(Math.abs(planner.daysBetween(b, slotIso)) >= 2, `${label}: barra em ${slotIso} depois de ${b}`);
+              assert.notEqual(w[i + 1]?.type, 'FORCA_BARRA', label);
+            }
+            if (['FORT_CORRIDA', 'ESPECIFICO_TAF'].includes(slot.type)) {
+              const run = w[i + 1]?.linkedRunId && runs.find((r) => r.id === w[i + 1].linkedRunId);
+              assert.ok(!run || run.status !== 'PENDENTE' || !jd.isHardRun(run.prescription), label);
+            }
+          });
+          if (day % 7 === 0) {
+            total += 1;
+            if (kinds(w).replace(/[^BP]/g, '').length === 3) full += 1;
+            assert.ok(kinds(w).includes('-'), `sem folga: ${label}`);
+          }
+          const today = w[day % 7];
+          if (rnd() < chance) {
+            if (today.linkedRunId) runs = done(runs, today.linkedRunId, iso);
+            else if (today.linkedTemplateId) sessions.push(session(iso, today.linkedTemplateId, day + 1));
+          } else if (rnd() < 0.3) sessions.push(session(iso, 'forca_barra_core', day + 1));
+        }
+      }
+    assert.ok(full / total > 0.85, `semanas com os 3 treinos de força: ${full}/${total}`);
+  });
+
+  await test('avisa ao abrir barra um dia depois de barra', () => {
+    const [barA, , run] = templates;
+    const log = [session('2026-11-24', 'forca_barra_volume')];
+    assert.equal(planner.recentBarDate(barA, log, [], '2026-11-25'), '2026-11-24');
+    assert.equal(planner.recentBarDate(barA, log, [], '2026-11-26'), null);
+    assert.equal(planner.recentBarDate(run, log, [], '2026-11-25'), null);
+  });
+
+  await test('prova na segunda ou terça protege o fim da semana anterior', () => {
+    for (const exam of ['2027-02-15', '2027-02-16'])
+      for (const split of ['SEG_QUA_SEX', 'TER_QUI_SAB', 'TER_QUI_DOM']) {
+        const w = planner.buildWeeklyPlan(split, plan, [], templates, D('2027-02-08'), exam);
+        w.forEach((slot, i) => {
+          const left = planner.daysBetween(planner.addDaysIso('2027-02-08', i), exam);
+          if (left < 3) assert.equal(slot.type, 'DESCANSO', `${split} ${exam} ${DAYS[i]}`);
+          if (left < 4) assert.ok(!slot.linkedTemplateId, `${split} ${exam} ${DAYS[i]}`);
+        });
+      }
+  });
+
   await test('ficha excluída não quebra a agenda', () => {
     const only = templates.filter((t) => t.id === 'forca_barra_core');
     const w = planner.buildWeeklyPlan('SEG_QUA_SEX', plan, [], only, D('2026-11-23'));
@@ -336,12 +441,13 @@ try {
   const pick = (template, c, id) => coach.adaptTemplate(template, c).exercises.find((e) => e.id === id);
   const week1 = cycleDate(0);
 
-  await test('ficha de fortalecimento para corrida não mudou', () => {
+  await test('fortalecimento para corrida: carga alta, quadril e core, sem barra', () => {
     const run = templates.find((t) => t.id === 'fort_corrida');
-    assert.equal(
-      run.exercises.map((e) => `${e.id}:${e.sets}:${e.targetRepsOrTime}:${e.restSeconds}`).join('|'),
-      'soleo_sentado:3:12–15 reps:60|agachamento_bulgaro:3:8–10 reps / perna:90|terra_romeno:3:8–10 reps:90|gluteo_medio_stepdown:2:8–10 reps / lado:60|tibial_anterior:2:15–20 reps:45'
-    );
+    const ids = run.exercises.map((e) => e.id);
+    for (const id of ['agachamento_forca', 'terra_romeno', 'soleo_sentado', 'gluteo_medio_stepdown', 'prancha_lateral']) assert.ok(ids.includes(id), id);
+    assert.ok(!ids.some((id) => id.startsWith('barra_')));
+    const sets = (week) => pick(run, ctx({ date: cycleDate(week) }), 'agachamento_forca').sets;
+    assert.deepEqual([sets(0), sets(2), sets(3)], [3, 4, 2]);
   });
 
   await test('ficha não repete exercício em nenhum nível, sexo ou semana', () => {
@@ -383,7 +489,7 @@ try {
     assert.match(tip, /5–6 reps em todas as séries/);
   });
 
-  await test('estudos: toda escolha tem fonte e a corrida fica de fora', () => {
+  await test('estudos: toda escolha tem fonte e nenhum fica sobrando', () => {
     const used = new Set();
     for (const [id, info] of Object.entries(evidence.TEMPLATE_EVIDENCE)) {
       assert.ok(templates.some((t) => t.id === id), id);
@@ -392,9 +498,10 @@ try {
         for (const key of c.studies) { assert.ok(evidence.STUDIES[key], key); used.add(key); }
       }
     }
+    for (const c of evidence.SCHEDULE_EVIDENCE.choices) for (const key of c.studies) { assert.ok(evidence.STUDIES[key], key); used.add(key); }
     assert.deepEqual(Object.keys(evidence.STUDIES).filter((k) => !used.has(k)), []);
     assert.ok(Object.values(evidence.STUDIES).every((s) => /^\d{8}$/.test(s.pmid)));
-    assert.equal(evidence.TEMPLATE_EVIDENCE.fort_corrida, undefined);
+    assert.equal(Object.keys(evidence.TEMPLATE_EVIDENCE).length, templates.length);
   });
 
   await test('fichas da versão anterior são atualizadas; editadas ficam', () => {

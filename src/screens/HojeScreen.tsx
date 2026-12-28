@@ -18,7 +18,9 @@ import {
 } from '../components/UiKit';
 import { parseRunWorkoutSteps } from '../domain/runStepParser';
 import { avaliarTaf, resumoAvaliacao, TAF_MIN_TOTAL } from '../domain/prfTafScoring';
+import { EvidencePanel } from '../components/EvidencePanel';
 import { CYCLE_LABELS, strengthCycleWeek } from '../domain/strengthCoach';
+import { SCHEDULE_EVIDENCE } from '../domain/trainingEvidence';
 import { analyzeNextPointGain, READINESS_OPTIONS } from '../domain/tafCoachEngine';
 import type {
   PlannedDaySlot,
@@ -591,6 +593,11 @@ export function HojeScreen({
             );
           })}
         </div>
+        <EvidencePanel
+          title="Por que a semana é assim"
+          evidence={SCHEDULE_EVIDENCE}
+          className="border rounded-[4px] bg-white dark:bg-[#121216]"
+        />
       </section>
 
       {/* Mobile Stacked Dossier + Readiness & Priority Coach */}
@@ -854,7 +861,10 @@ export function HojeScreen({
                       : 'bg-[#F3F1EC] dark:bg-[#1A1A20] border-[#D6D2C7] dark:border-[#26262E] text-[#111114] dark:text-[#F5F4EF]'
                   }`}
                 >
-                  <span>{opt.label}</span>
+                  <span className="text-left py-2">
+                    {opt.label}
+                    <span className={`block text-xs font-normal ${selected ? '' : 'text-[#6B6B76] dark:text-[#8A8A96]'}`}>{opt.note}</span>
+                  </span>
                   {selected && <CheckCircle2 className="w-4 h-4" />}
                 </button>
               );

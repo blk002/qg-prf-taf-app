@@ -18,6 +18,7 @@ import { ActionButton, MetadataLine } from '../components/UiKit';
 import { CYCLE_LABELS, sessionTotalReps, strengthCycleWeek } from '../domain/strengthCoach';
 import { isLowerBetter } from '../domain/strengthModels';
 import { ExerciseGuides } from '../domain/exerciseGuides';
+import { TEMPLATE_EVIDENCE } from '../domain/trainingEvidence';
 import type {
   ExerciseGuide,
   ExerciseTemplate,
@@ -413,7 +414,14 @@ export function ForcaScreen({
                 </div>
               ))}
             </div>
-            {!activeTemplate.customized && <EvidencePanel key={activeTemplate.id} templateId={activeTemplate.id} />}
+            {!activeTemplate.customized && (
+              <EvidencePanel
+                key={activeTemplate.id}
+                title="Por que esta ficha é assim"
+                evidence={TEMPLATE_EVIDENCE[activeTemplate.id]}
+                className="border-t"
+              />
+            )}
           </section>
         )}
       </div>

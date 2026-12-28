@@ -154,6 +154,62 @@ export const STUDIES: Record<string, Study> = {
     finding: 'Reduzir séries e dias nas semanas 4 e 8 não prejudicou o ganho de músculo nem de resistência de força.',
     limit: 'Iniciantes, em exercícios isolados.',
   },
+  corredorForca: {
+    pmid: '38627351',
+    ref: 'Llanos-Lagos e col., 2024 (meta-análise com corredores)',
+    finding: 'Força com carga alta melhorou o desempenho na corrida. O efeito foi maior quando combinada com outro método, como saltos.',
+    limit: 'Certeza da evidência de muito baixa a moderada. O VO2máx não mudou.',
+  },
+  soleo: {
+    pmid: '33499791',
+    ref: 'Bohm e col., 2021 (estudo controlado, 23 pessoas)',
+    finding: 'Quatorze semanas de treino forte de panturrilha reduziram em 4% o gasto de energia ao correr.',
+    limit: 'Poucas pessoas, e o protocolo não é igual ao da ficha.',
+  },
+  quadrilCore: {
+    pmid: '38724071',
+    ref: 'Leppänen e col., 2024 (ensaio randomizado, 325 corredores iniciantes)',
+    finding: 'Exercícios de quadril e core reduziram em 34% o risco de lesão nas pernas em 24 semanas. O grupo de tornozelo e pé não teve esse ganho.',
+    limit: 'Feito antes das corridas e com fisioterapeuta; a maioria eram mulheres.',
+  },
+  recuperacaoFalha: {
+    pmid: '28965198',
+    ref: 'Morán-Navarro e col., 2017 (10 homens treinados)',
+    finding: 'Treinar até a falha atrasa a recuperação em 24 a 48 horas. Sem falhar, ela é mais rápida.',
+    limit: 'Mediu supino e agachamento, não barra fixa.',
+  },
+  diasSeguidos: {
+    pmid: '29967584',
+    ref: 'Yang e col., 2018 (ensaio randomizado, 30 homens)',
+    finding: 'Três treinos em dias seguidos ou com 48 a 72 horas de intervalo deram o mesmo ganho de força em 12 semanas, inclusive na puxada.',
+    limit: 'Ou seja, separar os dias de barra é uma escolha de segurança e qualidade, não uma exigência provada.',
+  },
+  pernasCorrida: {
+    pmid: '28702901',
+    ref: 'Doma e col., 2017 (revisão)',
+    finding: 'Um treino de força pode piorar a corrida por horas ou até dias, quando a recuperação é curta.',
+  },
+  forcaAlternada: {
+    pmid: '26241612',
+    ref: 'Doma e Deakin, 2015 (24 pessoas)',
+    finding: 'Força em dias alternados com corrida todos os dias deixou as pernas mais fracas e piorou a corrida em esforço máximo ao longo de 6 dias.',
+  },
+  intervaloForcaCorrida: {
+    pmid: '25546450',
+    ref: 'Robineau e col., 2016 (ensaio randomizado, 58 jogadores de rúgbi)',
+    finding: 'Separar força e corrida por 24 horas deu mais ganho de VO2 do que fazer juntas ou com 6 horas de intervalo.',
+  },
+  depoisDoTiro: {
+    pmid: '35721873',
+    ref: 'Riazati e col., 2022 (20 corredores)',
+    finding: 'Vinte e quatro horas depois de 6 tiros de 800 m, a maioria já tinha se recuperado, mas uma parte ainda estava com a força reduzida.',
+  },
+  saltosSeguidos: {
+    pmid: '24149761',
+    ref: 'Ramírez-Campillo e col., 2015 (ensaio randomizado, 166 jovens)',
+    finding: 'Duas sessões de saltos por semana, em dias seguidos ou não, melhoraram igual o salto e a agilidade.',
+    limit: 'Jogadores de futebol de 10 a 17 anos.',
+  },
   manutencao: {
     pmid: '33629972',
     ref: 'Spiering e col., 2021 (revisão narrativa)',
@@ -193,6 +249,17 @@ export const TEMPLATE_EVIDENCE: Record<string, TemplateEvidence> = {
     ],
     gaps: 'Os estudos consultados não comparam séries de 30 segundos com outras formas de treinar o abdominal de 1 minuto. O ritmo vem da lógica de treinar parecido com a prova.',
   },
+  fort_corrida: {
+    summary: 'Poucos exercícios, com carga alta e longe da falha, mais uma dose de saltos. Quadril e core entram para prevenir lesão.',
+    choices: [
+      { what: 'Agachamento e terra pesados, com saltos', studies: ['corredorForca'] },
+      { what: 'Panturrilha com carga alta', studies: ['soleo'] },
+      { what: 'Step-down e prancha lateral', studies: ['quadrilCore'] },
+      { what: 'Parar com 2 repetições na reserva', studies: ['falha', 'recuperacaoFalha'] },
+      { what: 'Longe da próxima corrida forte', studies: ['pernasCorrida'] },
+    ],
+    gaps: 'A elevação de tibial saiu porque uma revisão antiga não achou método que prevenisse canelite com segurança, e nenhum estudo consultado testou esse exercício. Se você sente dor na canela, procure um profissional.',
+  },
   esp_impulsao: {
     summary: 'O próprio salto da prova vem primeiro, com você descansado, somado a saltos em uma perna, salto vertical e agachamento.',
     choices: [
@@ -216,6 +283,20 @@ export const TEMPLATE_EVIDENCE: Record<string, TemplateEvidence> = {
     ],
     gaps: 'Nenhum estudo consultado usou o shuttle run de 9,14 m com blocos. A escolha vem de testes parecidos de mudança de direção.',
   },
+};
+
+export const SCHEDULE_EVIDENCE: TemplateEvidence = {
+  summary:
+    'A agenda nunca marca barra em dois dias seguidos, deixa pelo menos 48 h entre o treino de pernas e a próxima corrida forte e guarda um dia de folga. Ela usa o que você registrou: se treinar fora do dia, o resto da semana se ajusta.',
+  choices: [
+    { what: 'Um dia livre entre os treinos de barra', studies: ['recuperacaoFalha', 'diasSeguidos'] },
+    { what: 'Barra 2 vezes por semana', studies: ['frequencia', 'militarBarra'] },
+    { what: 'Pernas a 48 h ou mais da próxima corrida forte', studies: ['pernasCorrida', 'forcaAlternada'] },
+    { what: 'Pernas longe do tiro do dia anterior, quando dá', studies: ['depoisDoTiro'] },
+    { what: 'Força e corrida em dias diferentes', studies: ['intervaloForcaCorrida', 'concorrente'] },
+    { what: 'Poucos saltos em mais de um dia da semana', studies: ['saltosSeguidos'] },
+  ],
+  gaps: 'Nenhum estudo consultado testou esta semana inteira, com 3 corridas e 3 treinos de força para o TAF. As 48 horas são uma margem prudente, não um número exato.',
 };
 
 export function studyUrl(study: Study): string {

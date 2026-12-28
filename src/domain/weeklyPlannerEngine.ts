@@ -1,19 +1,21 @@
 import { estimateRunDurationMinutes, isHardRun } from './jackDanielsPlan';
-import { findWeakestTest } from './prfTafScoring';
+import { findWeakestTest, parseDateToIso } from './prfTafScoring';
+import { BAR_GAP_DAYS, planStrengthDays, type StrengthKind } from './strengthSchedule';
 import type {
   PlannedDaySlot,
   PlannedDayType,
   RoutineTrainingBlock,
   RunWorkout,
+  StrengthSession,
   TafSimulado,
   WeeklySplitPreset,
   WorkoutTemplate,
 } from './types';
 
-export const WEEKLY_SPLIT_OPTIONS: { key: WeeklySplitPreset; label: string; runDays: string[] }[] = [
-  { key: 'SEG_QUA_SEX', label: 'Seg / Qua / Sex', runDays: ['seg', 'qua', 'sex'] },
-  { key: 'TER_QUI_SAB', label: 'Ter / Qui / Sáb', runDays: ['ter', 'qui', 'sab'] },
-  { key: 'TER_QUI_DOM', label: 'Ter / Qui / Dom', runDays: ['ter', 'qui', 'dom'] },
+export const WEEKLY_SPLIT_OPTIONS: { key: WeeklySplitPreset; label: string; runDays: string[]; note: string }[] = [
+  { key: 'SEG_QUA_SEX', label: 'Seg / Qua / Sex', runDays: ['seg', 'qua', 'sex'], note: 'Boa recuperação: folga no sábado e pernas no domingo.' },
+  { key: 'TER_QUI_SAB', label: 'Ter / Qui / Sáb', runDays: ['ter', 'qui', 'sab'], note: 'Boa recuperação: pernas na segunda e folga no domingo.' },
+  { key: 'TER_QUI_DOM', label: 'Ter / Qui / Dom', runDays: ['ter', 'qui', 'dom'], note: 'Recuperação mais apertada: as pernas ficam logo depois de uma corrida forte.' },
 ];
 
 const WEEK_ORDER: [string, string][] = [
@@ -111,13 +113,65 @@ export function planForExam(
   return { weeksLeft, weeks, dropped: pending.filter((w) => !weeks.includes(w)), spare: 0 };
 }
 
+/** O que já foi treinado, para a agenda respeitar a recuperação de verdade. */
+export interface StrengthLog {
+  sessions?: StrengthSession[];
+  /** Dia marcado como feito sem registro de séries. */
+  markedDone?: string | null;
+}
+
+const BAR_EXERCISE = /^(barra_|puxada_alta)/;
+
+function sessionHasBar(session: StrengthSession): boolean {
+  return session.exercises.some((e) => BAR_EXERCISE.test(e.exerciseId) && e.sets.length > 0);
+}
+
+function sessionKind(session: StrengthSession, templates: WorkoutTemplate[]): StrengthKind | null {
+  if (session.templateId === 'forca_barra_core') return 'BARRA_A';
+  if (session.templateId === 'forca_barra_volume') return 'BARRA_B';
+  if (['fort_corrida', 'esp_impulsao', 'esp_shuttle'].includes(session.templateId)) return 'PERNAS';
+  if (sessionHasBar(session)) return 'BARRA_A';
+  const target = templates.find((t) => t.id === session.templateId)?.targetTest ?? '';
+  return ['Corrida', 'Impulsão', 'Shuttle Run'].includes(target) ? 'PERNAS' : null;
+}
+
+/** Dias com barra: treinos registrados e simulados. */
+function barDates(sessions: StrengthSession[], tafHistory: TafSimulado[]): string[] {
+  return [
+    ...sessions.filter((s) => s.dateIso && sessionHasBar(s)).map((s) => s.dateIso as string),
+    ...tafHistory
+      .filter((s) => s.barra > 0 && !(s.naoRealizadas ?? []).includes('Barra Fixa'))
+      .map((s) => parseDateToIso(s.data) ?? ''),
+  ].filter(Boolean);
+}
+
+/** Quando treinar barra agora quebraria as 48 h, devolve o dia do último treino de barra. */
+export function recentBarDate(
+  template: WorkoutTemplate,
+  sessions: StrengthSession[],
+  tafHistory: TafSimulado[],
+  todayIso: string
+): string | null {
+  if (!template.exercises.some((e) => BAR_EXERCISE.test(e.id))) return null;
+  return (
+    barDates(sessions, tafHistory)
+      .filter((d) => {
+        const gap = daysBetween(d, todayIso);
+        return gap >= 0 && gap < BAR_GAP_DAYS;
+      })
+      .sort()
+      .pop() ?? null
+  );
+}
+
 export function buildWeeklyPlan(
   preset: WeeklySplitPreset,
   runWorkouts: RunWorkout[],
   tafHistory: TafSimulado[],
   templates: WorkoutTemplate[],
   referenceDate: Date = new Date(),
-  examDate: string | null = null
+  examDate: string | null = null,
+  log: StrengthLog = {}
 ): PlannedDaySlot[] {
   const split = WEEKLY_SPLIT_OPTIONS.find((o) => o.key === preset) ?? WEEKLY_SPLIT_OPTIONS[0];
 
@@ -221,7 +275,7 @@ export function buildWeeklyPlan(
   let pendingCursor = 0;
   for (const dayKey of upcomingUnoccupiedRunDays) {
     const dayIso = dayKeyToIso[dayKey];
-    if (examDate && examPlan && isExamWeek && daysBetween(dayIso, examDate) < 3) continue;
+    if (examDate && examPlan && daysBetween(dayIso, examDate) < 3) continue;
     const nextRun = pendingRuns[pendingCursor];
     if (!nextRun) break;
     // 48 h entre treinos fortes: se o último foi ontem ou hoje, este dia vira recuperação.
@@ -278,24 +332,84 @@ export function buildWeeklyPlan(
 
   const weakest = findWeakestTest(tafHistory)?.name ?? null;
   const nonRunKeys = WEEK_ORDER.map(([k]) => k).filter((k) => !split.runDays.includes(k));
-  const restKey = nonRunKeys.includes('dom') ? 'dom' : nonRunKeys[nonRunKeys.length - 1];
-  const strengthKeys = nonRunKeys.filter((k) => k !== restKey);
 
-  // Pernas e saltos vão no dia mais longe do próximo treino forte; os outros dois são de barra.
-  const isHardDay = (key: string | undefined) =>
-    Boolean(key && runAssignments[key] && isHardRun(runAssignments[key].run.prescription));
-  const gapToHard = (key: string): number => {
-    const start = DAY_INDEX[key];
-    for (let gap = 1; gap <= 6; gap++) {
-      // Depois de domingo, assume treino leve na abertura da semana seguinte e forte no 2º dia.
-      const next = WEEK_ORDER[start + gap]?.[0];
-      if (next ? isHardDay(next) : WEEK_ORDER[(start + gap) % 7][0] === split.runDays[1]) return gap;
-    }
-    return 7;
+  // Tudo em dias contados a partir da segunda desta semana.
+  const mondayIso = dayKeyToIso.seg;
+  const offset = (iso: string) => daysBetween(mondayIso, iso);
+  const sessions = (log.sessions ?? []).filter((s) => s.dateIso && s.dateIso <= todayIso);
+  const simDates = tafHistory.map((s) => parseDateToIso(s.data) ?? '').filter(Boolean);
+
+  // Corridas que ainda sobram começam a semana seguinte; sem elas, assume tiros no 2º e no 3º dia.
+  const nextRuns = pendingRuns.slice(pendingCursor, pendingCursor + 3);
+  const nextHard = split.runDays
+    .filter((_, i) => (nextRuns.length ? nextRuns[i] && isHardRun(nextRuns[i].prescription) : i > 0))
+    .map((d) => DAY_INDEX[d] + 7);
+  const hardRunDays = [
+    ...hardDates.map(offset),
+    ...Object.entries(runAssignments)
+      .filter(([, a]) => a.run.status === 'PENDENTE' && isHardRun(a.run.prescription))
+      .map(([day]) => DAY_INDEX[day]),
+    ...nextHard,
+    ...simDates.map(offset),
+    ...(examDate ? [offset(examDate)] : []),
+  ];
+
+  // Dia marcado como feito sem registro: vale o que estava previsto para ele.
+  const markedIso = log.markedDone ?? null;
+  const markedKey = markedIso ? isoToDayKey[markedIso] : undefined;
+  let markedKind: StrengthKind | null = null;
+  if (
+    markedIso &&
+    markedKey &&
+    markedIso <= todayIso &&
+    nonRunKeys.includes(markedKey) &&
+    !sessions.some((s) => s.dateIso === markedIso) &&
+    !runWorkouts.some((r) => r.completedDate === markedIso)
+  ) {
+    const [y, m, d] = markedIso.split('-').map(Number);
+    const planned = buildWeeklyPlan(preset, runWorkouts, tafHistory, templates, new Date(y, m - 1, d), examDate, {
+      sessions: sessions.filter((s) => (s.dateIso as string) < markedIso),
+    }).find((s) => s.dayKey === markedKey);
+    markedKind =
+      planned?.type === 'FORCA_BARRA'
+        ? planned.linkedTemplateId === 'forca_barra_volume'
+          ? 'BARRA_B'
+          : 'BARRA_A'
+        : planned?.type === 'FORT_CORRIDA' || planned?.type === 'ESPECIFICO_TAF'
+          ? 'PERNAS'
+          : null;
+  }
+
+  const barDone = barDates(sessions, tafHistory).filter((d) => d <= todayIso).map(offset);
+  const legsDone = sessions.filter((s) => sessionKind(s, templates) === 'PERNAS').map((s) => offset(s.dateIso as string));
+  if (markedIso && markedKind) (markedKind === 'PERNAS' ? legsDone : barDone).push(offset(markedIso));
+  const examOffset = examDate && examPlan ? offset(examDate) : null;
+  const farFromExam = (day: number) => examOffset === null || examOffset - day >= 4;
+
+  /** Melhor distribuição a partir de um dia, com o que já foi feito antes dele. */
+  const strengthFrom = (fromDay: number): Map<number, StrengthKind> => {
+    const before = (day: number) => day < fromDay || (fromDay === todayIndex && day === fromDay);
+    const lockedToday =
+      fromDay === todayIndex && (sessions.some((s) => s.dateIso === todayIso) || (markedIso === todayIso && markedKind !== null));
+    const credited = new Set<StrengthKind | null>(
+      sessions
+        .filter((s) => offset(s.dateIso as string) >= 0 && before(offset(s.dateIso as string)))
+        .map((s) => sessionKind(s, templates))
+    );
+    if (markedIso && markedKind && before(offset(markedIso))) credited.add(markedKind);
+    const wanted: StrengthKind[] = isExamWeek ? ['BARRA_B'] : ['BARRA_A', 'PERNAS', 'BARRA_B'];
+    return planStrengthDays({
+      freeDays: nonRunKeys
+        .map((k) => DAY_INDEX[k])
+        .filter((day) => day >= fromDay && !(lockedToday && day === todayIndex) && farFromExam(day)),
+      wanted: wanted.filter((k) => !credited.has(k)),
+      barDays: [...barDone.filter(before), ...(examOffset === null ? [] : [examOffset])],
+      legDays: legsDone.filter(before),
+      hardRunDays,
+    });
   };
-  const legsKey =
-    [...strengthKeys].sort((x, y) => gapToHard(y) - gapToHard(x) || DAY_INDEX[y] - DAY_INDEX[x])[0] ?? null;
-  const legsAllowed = legsKey !== null && gapToHard(legsKey) >= 2;
+  const strengthPlan = strengthFrom(todayIndex);
+  const mondayPlan = todayIndex > 0 ? strengthFrom(0) : strengthPlan;
 
   // O dia de pernas alterna: fortalecimento em uma semana, específico (salto ou shuttle) na outra.
   const weekNumber = Math.floor(Math.round(monday.getTime() / 86400000) / 7);
@@ -320,34 +434,64 @@ export function buildWeeklyPlan(
     };
   };
 
+  const REASONS: Record<StrengthKind, string> = {
+    BARRA_A: 'Dia principal de barra, com pelo menos 48 h desde o último treino de barra.',
+    BARRA_B: 'Segundo estímulo de barra e abdominal da semana, com pelo menos um dia de folga depois do outro.',
+    PERNAS: isSpecificWeek
+      ? weakest === 'Shuttle Run' || weakest === 'Impulsão'
+        ? `Foco em ${weakest}, sua menor nota no último simulado, a pelo menos 48 h da próxima corrida forte.`
+        : 'Potência e agilidade para o TAF, a pelo menos 48 h da próxima corrida forte.'
+      : 'Pernas fortes para correr melhor, a pelo menos 48 h da próxima corrida forte.',
+  };
+  const TEMPLATE_OF: Record<StrengthKind, string> = {
+    BARRA_A: 'forca_barra_core',
+    BARRA_B: 'forca_barra_volume',
+    PERNAS: isSpecificWeek ? specificId : 'fort_corrida',
+  };
+
   const strengthAssignments: Record<string, PlannedDaySlot> = {};
-  let barDays = 0;
-  strengthKeys.forEach((dayKey) => {
-    if (examDate && examPlan && isExamWeek) {
-      const daysToExam = daysBetween(dayKeyToIso[dayKey], examDate);
-      strengthAssignments[dayKey] =
-        daysToExam >= 4
-          ? strengthSlot(dayKey, 'forca_barra_volume', 'Semana da prova: só o treino leve de barra, sem pernas.')
-          : restSlot(dayKey, 'Semana da prova: poupe energia. Mobilidade leve e sono.');
+  nonRunKeys.forEach((dayKey) => {
+    const day = DAY_INDEX[dayKey];
+    const doneHere = sessions.filter((s) => s.dateIso === dayKeyToIso[dayKey]);
+    if (doneHere.length || (markedKind && markedKey === dayKey)) {
+      const session = doneHere[0];
+      const kind = session ? sessionKind(session, templates) : markedKind;
+      const base = strengthSlot(dayKey, session?.templateId ?? TEMPLATE_OF[kind ?? 'BARRA_A'], 'Treino feito neste dia.');
+      strengthAssignments[dayKey] = session
+        ? {
+            ...base,
+            type: kind === 'PERNAS' ? (session.templateId === 'fort_corrida' ? 'FORT_CORRIDA' : 'ESPECIFICO_TAF') : 'FORCA_BARRA',
+            title: session.title,
+          }
+        : base;
       return;
     }
-    if (dayKey === legsKey && legsAllowed) {
-      strengthAssignments[dayKey] = isSpecificWeek
-        ? strengthSlot(
-            dayKey,
-            specificId,
-            weakest === 'Shuttle Run' || weakest === 'Impulsão'
-              ? `Foco em ${weakest}, sua menor nota no último simulado. Longe dos tiros da semana.`
-              : 'Potência e agilidade para o TAF, longe dos tiros da semana.'
-          )
-        : strengthSlot(dayKey, 'fort_corrida', 'Pernas fortes para correr sem dor, longe dos tiros da semana.');
+    const kind = strengthPlan.get(day);
+    if (kind) {
+      strengthAssignments[dayKey] = strengthSlot(
+        dayKey,
+        TEMPLATE_OF[kind],
+        isExamWeek ? 'Semana da prova: só o treino leve de barra, sem pernas.' : REASONS[kind]
+      );
       return;
     }
-    barDays += 1;
-    strengthAssignments[dayKey] =
-      barDays === 1
-        ? strengthSlot(dayKey, 'forca_barra_core', 'Dia principal de barra. Os poucos saltos mantêm a técnica sem cansar as pernas.')
-        : strengthSlot(dayKey, 'forca_barra_volume', 'Segundo estímulo de barra e abdominal da semana, sem cansar as pernas.');
+    if (day < todayIndex && mondayPlan.has(day)) {
+      strengthAssignments[dayKey] = {
+        ...restSlot(dayKey, 'A agenda foi refeita com os dias que restam, sem juntar dois treinos de barra.'),
+        title: 'Força não registrada',
+        subtitle: 'Se você treinou neste dia, o app não tem o registro das séries.',
+      };
+      return;
+    }
+    const lastBar = Math.max(...barDone.filter((d) => d <= day), -99);
+    strengthAssignments[dayKey] = restSlot(
+      dayKey,
+      !farFromExam(day)
+        ? 'Prova chegando: poupe energia. Mobilidade leve e sono.'
+        : day >= todayIndex && day - lastBar < BAR_GAP_DAYS
+          ? 'Seu último treino de barra foi há menos de 48 horas. Hoje é dia de recuperar.'
+          : 'O corpo se adapta ao treino durante o descanso.'
+    );
   });
 
   return WEEK_ORDER.map(([dayKey, shortLabel]): PlannedDaySlot => {
@@ -367,7 +511,7 @@ export function buildWeeklyPlan(
         runStatus: examRun?.status,
       };
     }
-    if (examDate && examPlan && isExamWeek && !runAssignments[dayKey]) {
+    if (examDate && examPlan && !runAssignments[dayKey]) {
       const daysToExam = daysBetween(dayIso, examDate);
       if (daysToExam < 0) return restSlot(dayKey, 'Prova concluída: descanse e volte com corridas leves.');
       if (daysToExam < 3) return restSlot(dayKey, 'Véspera de prova: descanso, hidratação e sono.');
@@ -452,10 +596,6 @@ export function buildWeeklyPlan(
       };
     }
 
-    if (dayKey === restKey) {
-      return restSlot(dayKey, 'O corpo se adapta ao treino durante o descanso.');
-    }
-
     return strengthAssignments[dayKey];
   });
 }
@@ -488,7 +628,8 @@ export function buildPlannedRoutineBlocks(
   preferredStartMin = 390,
   completedBlocks: RoutineTrainingBlock[] = [],
   referenceDate: Date = new Date(),
-  examDate: string | null = null
+  examDate: string | null = null,
+  log: StrengthLog = {}
 ): RoutineTrainingBlock[] {
   const ref = new Date(
     referenceDate.getFullYear(),
@@ -499,7 +640,7 @@ export function buildPlannedRoutineBlocks(
   const monday = new Date(ref);
   monday.setDate(ref.getDate() - mondayOffset);
 
-  const weeklyPlan = buildWeeklyPlan(preset, runWorkouts, tafHistory, templates, ref, examDate);
+  const weeklyPlan = buildWeeklyPlan(preset, runWorkouts, tafHistory, templates, ref, examDate, log);
   const completedDates = new Set(
     completedBlocks.filter((b) => !b.isPlanned).map((b) => b.dateIso)
   );

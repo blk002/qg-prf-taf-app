@@ -1,14 +1,21 @@
 import { ChevronDown, ExternalLink } from 'lucide-react';
-import { STUDIES, studyUrl, TEMPLATE_EVIDENCE } from '../domain/trainingEvidence';
+import { STUDIES, studyUrl, type TemplateEvidence } from '../domain/trainingEvidence';
 
-/** Explica por que a ficha é assim e leva aos estudos no PubMed. */
-export function EvidencePanel({ templateId }: { templateId: string }) {
-  const evidence = TEMPLATE_EVIDENCE[templateId];
+/** Explica a escolha de uma ficha ou da agenda e leva aos estudos no PubMed. */
+export function EvidencePanel({
+  title,
+  evidence,
+  className = '',
+}: {
+  title: string;
+  evidence: TemplateEvidence | undefined;
+  className?: string;
+}) {
   if (!evidence) return null;
   return (
-    <details className="group border-t border-[#D6D2C7] dark:border-[#26262E]">
+    <details className={`group border-[#D6D2C7] dark:border-[#26262E] ${className}`}>
       <summary className="min-h-[48px] px-4 py-3 flex items-center justify-between gap-3 cursor-pointer list-none [&::-webkit-details-marker]:hidden text-sm font-semibold text-[#111114] dark:text-[#F5F4EF]">
-        <span>Por que esta ficha é assim</span>
+        <span>{title}</span>
         <ChevronDown className="w-4 h-4 shrink-0 text-[#6B6B76] dark:text-[#8A8A96] transition-transform group-open:rotate-180" />
       </summary>
       <div className="px-4 pb-4 space-y-4">

@@ -1,6 +1,7 @@
 import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
 import { BarChart3, CalendarDays, Dumbbell, Footprints, Trophy } from 'lucide-react';
 import { AppToolsModal, OfflineIndicator } from './components/PWAControls';
+import { formatLocalIsoDate, recentBarDate } from './domain/weeklyPlannerEngine';
 import { askConfirm, DialogHost, NoticeCard, ResumeBar, showToast } from './components/Dialogs';
 import { AccountSyncModal, WorkspaceShell } from './components/UiKit';
 import { useTrainingReminders } from './data/usePWAInstall';
@@ -112,6 +113,17 @@ export function App() {
     if (await confirmReplaceLive()) store.startGuidedRun(run);
   };
   const startStrength = async (template: WorkoutTemplate) => {
+    const today = formatLocalIsoDate(new Date());
+    const lastBar = recentBarDate(template, store.state.strengthHistory, store.state.tafHistory, today);
+    if (lastBar) {
+      const ok = await askConfirm({
+        title: `Você fez barra ${lastBar === today ? 'hoje' : 'ontem'}`,
+        body: 'O ideal é esperar 48 horas entre treinos de barra. Hoje prefira descansar ou fazer uma ficha sem barra.',
+        confirmLabel: 'Treinar mesmo assim',
+        cancelLabel: 'Voltar',
+      });
+      if (!ok) return;
+    }
     if (await confirmReplaceLive()) store.startStrengthWorkout(template);
   };
 

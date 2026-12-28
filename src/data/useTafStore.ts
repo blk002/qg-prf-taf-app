@@ -241,7 +241,8 @@ function effectiveRoutineBlocksForSync(st: TafAppState): RoutineTrainingBlock[] 
     st.preferredTrainingStartMin,
     completed,
     new Date(),
-    st.examDate
+    st.examDate,
+    { sessions: st.strengthHistory, markedDone: st.tafTrainingStatus.lastDoneDate }
   );
   return [...completed, ...planned].slice(0, 60);
 }
@@ -694,9 +695,19 @@ export function useTafStore() {
         state.tafHistory,
         state.strengthTemplates,
         today,
-        state.examDate
+        state.examDate,
+        { sessions: state.strengthHistory, markedDone: state.tafTrainingStatus.lastDoneDate }
       ),
-    [state.weeklySplitPreset, state.runWorkouts, state.tafHistory, state.strengthTemplates, state.examDate, today]
+    [
+      state.weeklySplitPreset,
+      state.runWorkouts,
+      state.tafHistory,
+      state.strengthTemplates,
+      state.examDate,
+      state.strengthHistory,
+      state.tafTrainingStatus.lastDoneDate,
+      today,
+    ]
   );
 
   const examPlan = useMemo(
@@ -834,7 +845,8 @@ export function useTafStore() {
       prev.tafHistory,
       prev.strengthTemplates,
       now,
-      prev.examDate
+      prev.examDate,
+      { sessions: prev.strengthHistory, markedDone: prev.tafTrainingStatus.lastDoneDate }
     ).find((s) => s.dayKey === weekdayKey(now));
     const run = slot?.linkedRunId ? prev.runWorkouts.find((r) => r.id === slot.linkedRunId) : null;
 
