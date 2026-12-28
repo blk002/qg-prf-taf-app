@@ -82,6 +82,8 @@ export interface ExerciseTemplate {
   /** Exercício contra o relógio: menos tempo é melhor (tiros, shuttle). */
   lowerIsBetter?: boolean;
   cue: string;
+  /** Exercício original da ficha, quando este entrou no lugar por falta de equipamento. */
+  swappedFrom?: ExerciseTemplate;
 }
 
 export interface WorkoutTemplate {
@@ -113,6 +115,8 @@ export interface ExerciseLog {
   restSeconds: number;
   cue: string;
   sets: LoggedSet[];
+  /** Repetições que ainda sobravam na última série (3 = três ou mais). Fica só no aparelho. */
+  repsLeft?: number;
 }
 
 export interface StrengthSession {
@@ -128,6 +132,8 @@ export interface StrengthSession {
   startedAtMin: number | null;
   /** Séries previstas na ficha (para mostrar treino parcial). */
   plannedSets?: number;
+  /** Exercícios em que a pessoa marcou dor. Fica só no aparelho. */
+  painIds?: string[];
   updatedAt?: number;
 }
 
@@ -155,6 +161,7 @@ export type PlannedDayType =
   | 'FORCA_BARRA'
   | 'FORT_CORRIDA'
   | 'ESPECIFICO_TAF'
+  | 'SIMULADO'
   | 'PROVA'
   | 'DESCANSO';
 
@@ -256,6 +263,12 @@ export interface TafAppState {
   /** Retrato da última sincronização, para reconhecer o que o site mudou. */
   syncedSimIds: number[];
   syncedDoneDate: string | null;
+  /** Trocas lembradas: exercício da ficha → substituto. Depende do lugar, então fica só no aparelho. */
+  exerciseSwaps: Record<string, string>;
+  /** Segunda-feira da semana em que o simulado sugerido foi dispensado. */
+  simuladoSkippedWeek: string | null;
+  /** Nota desejada na prova. */
+  goalPts: number;
 }
 
 export interface RemoteTafAppData {

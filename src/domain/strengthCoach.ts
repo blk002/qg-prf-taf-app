@@ -1,4 +1,5 @@
 import { sortSimulados } from './prfTafScoring';
+import { applySavedSwaps } from './exerciseSwaps';
 import { isLowerBetter } from './strengthModels';
 import type {
   ExerciseLog,
@@ -31,6 +32,8 @@ export interface StrengthContext {
   strengthHistory: StrengthSession[];
   readiness: ReadinessLevel;
   date: Date;
+  /** Trocas lembradas por falta de equipamento. */
+  swaps?: Record<string, string>;
 }
 
 /** Últimos registros de um exercício, do mais novo para o mais antigo. */
@@ -69,6 +72,8 @@ const ABS_KEEP = { masculino: 63, feminino: 50 };
  */
 function impliedMax(logs: ExerciseLog[], fraction: number, minSets: number): number {
   return logs.slice(0, 4).reduce((best, l) => {
+    // Série levada ao limite não prova que o máximo subiu.
+    if (l.repsLeft === 0) return best;
     const reps = l.sets.map((s) => s.repsOrSeconds).filter((r) => r > 0);
     return reps.length >= minSets ? Math.max(best, Math.round(Math.min(...reps) / fraction)) : best;
   }, 0);
@@ -195,16 +200,33 @@ export function adaptTemplate(template: WorkoutTemplate, ctx: StrengthContext): 
     return [ex];
   });
   const main = custom ? [] : mainExerciseIds(template.id, exercises);
-  return {
-    ...template,
-    exercises: exercises.map((ex) => {
-      let sets = ex.sets;
-      if (cycle === 2 && main.includes(ex.id) && !tired) sets += 1;
-      if (!custom && cycle === 3) sets -= 1;
-      if (tired) sets -= 1;
-      return { ...ex, sets: ex.sets <= 2 ? Math.max(1, Math.min(ex.sets, sets)) : Math.max(2, sets) };
-    }),
-  };
+  const adjusted = exercises.map((ex) => {
+    let sets = ex.sets;
+    if (cycle === 2 && main.includes(ex.id) && !tired) sets += 1;
+    if (!custom && cycle === 3) sets -= 1;
+    if (tired) sets -= 1;
+    return { ...ex, sets: ex.sets <= 2 ? Math.max(1, Math.min(ex.sets, sets)) : Math.max(2, sets) };
+  });
+  return { ...template, exercises: applySavedSwaps(adjusted, ctx.swaps ?? {}) };
+}
+
+const PAIN_MEMORY_DAYS = 28;
+
+/** Aviso quando a pessoa marcou dor neste exercício na última vez, nas últimas 4 semanas. */
+export function painWarning(history: StrengthSession[], exerciseId: string, today: Date): string | null {
+  const seen = [...history]
+    .sort((a, b) => b.id - a.id)
+    .filter((s) => s.dateIso && (s.painIds?.includes(exerciseId) || s.exercises.some((e) => e.exerciseId === exerciseId)));
+  const painless = seen.findIndex((s) => !s.painIds?.includes(exerciseId));
+  const streak = painless === -1 ? seen.length : painless;
+  if (streak === 0) return null;
+  const [y, m, d] = (seen[0].dateIso as string).split('-').map(Number);
+  const age = (Date.UTC(today.getFullYear(), today.getMonth(), today.getDate()) - Date.UTC(y, m - 1, d)) / 86400000;
+  if (age > PAIN_MEMORY_DAYS) return null;
+  const when = `${String(d).padStart(2, '0')}/${String(m).padStart(2, '0')}`;
+  return streak >= 2
+    ? `Você marcou dor aqui ${streak} vezes seguidas. Deixe este exercício de lado e procure um médico ou fisioterapeuta.`
+    : `Você marcou dor aqui em ${when}. Se ainda dói, não faça. Se passou, comece mais leve e pare se voltar.`;
 }
 
 /** Exercícios cuja faixa o próprio app recalcula pelo máximo do atleta. */
@@ -242,7 +264,9 @@ export function strengthProgressionTip(exercise: ExerciseTemplate, logs: Exercis
     return `Meta: baixar de ${best.toFixed(2).replace('.', ',')} s (melhor recente).`;
   }
 
+  const left = logs[0].repsLeft;
   if (AUTO_RANGE_IDS.has(exercise.id) && range && last.every((s) => s.weightKg <= 0)) {
+    if (left === 0) return `Da última vez você foi até o limite. Hoje pare com 2 reps sobrando, mesmo que faça menos.`;
     return `Meta: ${exercise.targetRepsOrTime} em todas as séries, parando antes da falha. A faixa acompanha a sua evolução.`;
   }
 
@@ -259,8 +283,12 @@ export function strengthProgressionTip(exercise: ExerciseTemplate, logs: Exercis
       : `Duas sessões abaixo da faixa: faça séries menores (${Math.max(1, Math.floor(top.repsOrSeconds * 0.7))}${unit}) e some mais séries.`;
   }
   const atTop = range !== null && last.length >= Math.min(2, exercise.sets) && last.every((s) => s.repsOrSeconds >= range.high);
+  const same = top.weightKg > 0 ? `${kg(top.weightKg)} kg × ${top.repsOrSeconds}${unit}` : `${top.repsOrSeconds}${unit}`;
+  if (left === 0) return `Da última vez não sobrou nenhuma: repita ${same} e tente terminar com 2 sobrando.`;
+  if (left === 1 && atTop) return `Repita ${same}. Suba só quando sobrarem 2 no fim.`;
+  const easy = left === 3 && range !== null && last.every((s) => s.repsOrSeconds >= range.low);
   if (top.weightKg > 0) {
-    return atTop
+    return atTop || easy
       ? `Meta: suba para ${kg(top.weightKg + loadStep(top.weightKg))} kg × ${range!.low}${unit}.`
       : `Meta: ${kg(top.weightKg)} kg × ${top.repsOrSeconds + (exercise.isTimed ? 5 : 1)}${unit}.`;
   }

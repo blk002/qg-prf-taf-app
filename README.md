@@ -34,6 +34,11 @@ Edital PRF nº 1/2021: mínimo de 2,0 em cada prova e 15 pontos no total (média
 ## Fichas de força
 As fichas de barra, abdominal, impulsão e shuttle seguem os estudos listados em `src/domain/trainingEvidence.ts`, com link do PubMed e limites de cada um. Na aba **Treinos**, abra **Por que esta ficha é assim** para ler. O ajuste por nível fica em `src/domain/strengthCoach.ts`.
 
+- **Esforço e dor:** ao fim de cada exercício o app pergunta quantas repetições sobraram e usa a resposta na próxima meta. Dor e esforço ficam só no aparelho (e no backup exportado); não vão para o Supabase.
+- **Trocas:** equivalentes por falta de equipamento em `src/domain/exerciseSwaps.ts`.
+- **Simulado na agenda:** entra na semana leve do ciclo, no último dia de corrida, com folga no dia seguinte. A corrida desse dia passa para a próxima data.
+- **Previsão para a prova:** `src/domain/examForecast.ts`. Precisa de 3 simulados em pelo menos 28 dias e nunca projeta além do período observado.
+
 ---
 
 ## Sincronização com o QG da PRF (Supabase)

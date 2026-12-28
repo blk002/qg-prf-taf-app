@@ -235,6 +235,9 @@ export function App() {
           onUpdateSet={store.updateActiveSetInputs}
           onToggleSetDone={store.toggleActiveSetCompleted}
           onAddSet={store.addActiveSet}
+          onSetEffort={store.setActiveEffort}
+          onTogglePain={store.toggleActivePain}
+          onSwapExercise={store.swapActiveExercise}
           onAdjustRest={store.adjustRestTimer}
           onSkipRest={store.skipRestTimer}
           onOpenExerciseGuide={setActiveGuide}
@@ -331,6 +334,11 @@ export function App() {
               onStartStrengthWorkout={(tpl) => void startStrength(tpl)}
               onNavigateToRun={() => setCurrentTab('CORRIDA')}
               onNavigateToTaf={() => setCurrentTab('TAF')}
+              onStartSimulado={() => setIsGuidedExamActive(true)}
+              onSkipSimulado={() => {
+                store.skipSimulado();
+                showToast('Simulado dispensado nesta semana. A corrida voltou para o dia dela.');
+              }}
             />
           )}
 
@@ -384,6 +392,8 @@ export function App() {
             <PerformanceDashboardScreen
               state={store.state}
               isDark={isDark}
+              todayIso={store.todayIso}
+              onSetGoal={store.setGoalPts}
               onLogVdot={store.logVdotCheckpoint}
               onDeleteVdot={store.deleteVdotCheckpoint}
               onCalculateVdotFromTest={store.updateVdotFromTest}

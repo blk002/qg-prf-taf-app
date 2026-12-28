@@ -50,6 +50,8 @@ function slotTag(slot: PlannedDaySlot): string {
       return 'BASE';
     case 'ESPECIFICO_TAF':
       return 'TAF';
+    case 'SIMULADO':
+      return 'SIMULADO';
     case 'PROVA':
       return 'PROVA';
     default:
@@ -107,6 +109,8 @@ export function HojeScreen({
   onStartStrengthWorkout,
   onNavigateToRun,
   onNavigateToTaf,
+  onStartSimulado,
+  onSkipSimulado,
 }: {
   state: TafAppState;
   todayIso: string;
@@ -135,6 +139,8 @@ export function HojeScreen({
   onStartStrengthWorkout: (tpl: WorkoutTemplate) => void;
   onNavigateToRun: () => void;
   onNavigateToTaf: () => void;
+  onStartSimulado: () => void;
+  onSkipSimulado: () => void;
 }) {
   const [selectedDayKey, setSelectedDayKey] = useState(todayDayKey);
   const [showSplitModal, setShowSplitModal] = useState(false);
@@ -194,7 +200,12 @@ export function HojeScreen({
     todayLinkedRun &&
       (todayLinkedRun.status === 'FEITO' || todayLinkedRun.status === 'PARCIAL')
   );
-  const isTodayMissionDone = todayLinkedRun ? todayRunDone : isDoneToday;
+  const isTodaySimulado = todaySlot?.type === 'SIMULADO';
+  const isTodayMissionDone = isTodaySimulado
+    ? todaySlot.runStatus === 'FEITO'
+    : todayLinkedRun
+      ? todayRunDone
+      : isDoneToday;
 
   const parsedSteps = useMemo(
     () => (linkedRun ? parseRunWorkoutSteps(linkedRun, paces) : []),
@@ -344,14 +355,14 @@ export function HojeScreen({
                 )}
 
                 <div className="flex flex-wrap items-center gap-2.5 pt-1">
-                  <button
+                  {!isTodaySimulado && <button
                     type="button"
                     onClick={onToggleDoneToday}
                     className="min-h-[44px] px-4 rounded-[4px] border bg-[#15803D]/25 border-[#22C55E]/60 text-[#86EFAC] text-xs font-mono font-bold uppercase tracking-[0.06em] inline-flex items-center gap-2 cursor-pointer transition-colors"
                   >
                     <CheckCircle2 className="w-4 h-4 text-[#22C55E]" />
                     <span>Desfazer</span>
-                  </button>
+                  </button>}
 
                   {editableTodayRun ? (
                     <button
@@ -417,6 +428,21 @@ export function HojeScreen({
                       icon={<Dumbbell className="w-4 h-4" />}
                       onClick={() => onStartStrengthWorkout(todayLinkedTemplate)}
                     />
+                  ) : isTodaySimulado ? (
+                    <>
+                      <ActionButton
+                        text="Iniciar simulado guiado"
+                        icon={<Play className="w-4 h-4 fill-current" />}
+                        onClick={onStartSimulado}
+                      />
+                      <button
+                        type="button"
+                        onClick={onSkipSimulado}
+                        className="min-h-[44px] px-4 rounded-[4px] bg-white/10 border border-white/20 text-xs font-semibold text-[#F5F4EF] cursor-pointer"
+                      >
+                        Pular nesta semana
+                      </button>
+                    </>
                   ) : (
                     <ActionButton
                       text="Abrir Plano de Corrida"
@@ -425,14 +451,14 @@ export function HojeScreen({
                     />
                   )}
 
-                  <button
+                  {!isTodaySimulado && <button
                     type="button"
                     onClick={onToggleDoneToday}
                     className="min-h-[44px] px-4 rounded-[4px] border bg-black/45 hover:bg-black/70 border-white/20 text-[#F5F4EF] text-xs font-mono font-bold uppercase tracking-[0.06em] inline-flex items-center gap-2 cursor-pointer transition-colors"
                   >
                     <Circle className="w-4 h-4 text-[#A1A1AA]" />
                     <span>Marcar como feito</span>
-                  </button>
+                  </button>}
                 </div>
               </>
             )}
@@ -766,6 +792,15 @@ export function HojeScreen({
                   onClick={() => onStartStrengthWorkout(linkedTemplate)}
                   className="w-full"
                 />
+              ) : selectedSlot.type === 'SIMULADO' ? (
+                selectedSlot.runStatus === 'FEITO' ? (
+                  <ActionButton text="Ver resultado" variant="secondary" onClick={onNavigateToTaf} className="w-full" />
+                ) : (
+                  <>
+                    <ActionButton text="Iniciar simulado guiado" icon={<Play className="w-4 h-4 fill-current" />} onClick={onStartSimulado} className="w-full" />
+                    <ActionButton text="Pular nesta semana" variant="secondary" onClick={onSkipSimulado} className="w-full" />
+                  </>
+                )
               ) : selectedSlot.type === 'CORRIDA_REAGENDADA' &&
                 selectedSlot.rescheduledTargetDayKey ? (
                 <ActionButton

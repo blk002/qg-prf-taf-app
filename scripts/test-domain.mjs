@@ -32,6 +32,8 @@ const modules = [
   'domain/trainingEvidence',
   'domain/liveTimers',
   'data/stateModel',
+  'domain/exerciseSwaps',
+  'domain/examForecast',
 ];
 
 try {
@@ -44,7 +46,7 @@ try {
     platform: 'node',
     logLevel: 'error',
   });
-  const [scoring, vdot, jd, parser, planner, guides, strength, coach, taf, evidence, live, model] = await Promise.all(
+  const [scoring, vdot, jd, parser, planner, guides, strength, coach, taf, evidence, live, model, swaps, forecast] = await Promise.all(
     modules.map((m) => import(pathToFileURL(resolve(tmpDir, `${m}.js`)).href))
   );
 
@@ -265,7 +267,7 @@ try {
           const run = next?.linkedRunId && runs.find((r) => r.id === next.linkedRunId);
           assert.ok(!run || !jd.isHardRun(run.prescription), `${split} semana ${week}: ${slot.dayKey}`);
         });
-        assert.ok(w.filter((s) => s.type === 'FORCA_BARRA').length >= 2, `${split} semana ${week}: barra`);
+        assert.ok(w.filter((s) => s.type === 'FORCA_BARRA' || s.type === 'SIMULADO').length >= 2, `${split} semana ${week}: barra`);
       }
     }
   });
@@ -340,7 +342,7 @@ try {
               assert.ok(!run || run.status !== 'PENDENTE' || !jd.isHardRun(run.prescription), label);
             }
           });
-          if (day % 7 === 0) {
+          if (day % 7 === 0 && !w.some((s) => s.type === 'SIMULADO')) {
             total += 1;
             if (kinds(w).replace(/[^BP]/g, '').length === 3) full += 1;
             assert.ok(kinds(w).includes('-'), `sem folga: ${label}`);
@@ -765,6 +767,114 @@ try {
     const backup = JSON.stringify({ state: edit(base, 'II-7-Q1', { status: 'FEITO', completedDate: '2026-12-01' }) });
     const { next } = model.readBackup(backup, synced(cloud), 500);
     assert.equal(model.mergeRemoteAndLocal(next, remoteOf(cloud)).runWorkouts.find((r) => r.id === 'II-7-Q1').status, 'FEITO');
+  });
+
+  // Simulado na agenda
+  const lightWeek = (from) => {
+    for (let i = 0; i < 28; i++) { const iso = planner.addDaysIso(from, i); if (D(iso).getDay() === 1 && coach.strengthCycleWeek(D(iso)) === 3) return iso; }
+  };
+  const simWeek = lightWeek('2026-11-30');
+  const trained = ['II-7-Q1', 'II-7-Q2', 'II-7-Q3'].reduce((r, id, i) => done(r, id, planner.addDaysIso(simWeek, -14 + i * 2)), plan);
+
+  await test('simulado entra na semana leve, sem perder corrida nem apertar a barra', () => {
+    for (const split of ['SEG_QUA_SEX', 'TER_QUI_SAB', 'TER_QUI_DOM']) {
+      const w = planner.buildWeeklyPlan(split, trained, [], templates, D(simWeek));
+      const i = w.findIndex((s) => s.type === 'SIMULADO');
+      assert.ok(i >= 4, split);
+      w.forEach((s, d) => { if (s.type === 'FORCA_BARRA') assert.ok(Math.abs(d - i) >= 2, `${split} barra perto do simulado`); });
+      assert.ok(!['FORT_CORRIDA', 'ESPECIFICO_TAF'].includes(w[i - 1].type), split);
+      if (w[i + 1]) assert.equal(w[i + 1].type, 'DESCANSO', split);
+      assert.deepEqual(w.filter((s) => s.linkedRunId).map((s) => s.linkedRunId), ['II-8-Q1', 'II-8-Q2'], split);
+      const skipped = planner.buildWeeklyPlan(split, trained, [], templates, D(simWeek), null, { simuladoSkippedWeek: simWeek });
+      assert.equal(skipped[i].linkedRunId, 'II-8-Q3', split);
+    }
+  });
+
+  await test('simulado não é sugerido cedo, repetido ou perto da prova', () => {
+    const has = (...a) => planner.buildWeeklyPlan(...a).some((s) => s.type === 'SIMULADO' && s.runStatus !== 'FEITO');
+    const br = (iso) => iso.split('-').reverse().join('/');
+    assert.equal(has('SEG_QUA_SEX', plan, [], templates, D(simWeek)), false);
+    assert.equal(has('SEG_QUA_SEX', trained, [sim(1, br(planner.addDaysIso(simWeek, -7)))], templates, D(simWeek)), false);
+    assert.equal(has('SEG_QUA_SEX', trained, [], templates, D(simWeek), planner.addDaysIso(simWeek, 14)), false);
+    assert.equal(has('SEG_QUA_SEX', trained, [], templates, D(planner.addDaysIso(simWeek, 7))), false);
+    const friday = planner.addDaysIso(simWeek, 4);
+    const w = planner.buildWeeklyPlan('SEG_QUA_SEX', trained, [sim(1, br(friday))], templates, D(friday));
+    assert.equal(w[4].type, 'SIMULADO');
+    assert.equal(w[4].runStatus, 'FEITO');
+    assert.equal(w[5].type, 'DESCANSO');
+  });
+
+  await test('trocas: ids únicos, guia próprio e registro separado', () => {
+    const known = new Set(guides.ExerciseGuides.all().map((g) => g.exerciseId));
+    for (const [base, options] of Object.entries(swaps.EXERCISE_ALTERNATIVES)) {
+      assert.ok(options.length, base);
+      for (const o of options) { assert.ok(known.has(o.id), o.id); assert.notEqual(o.id, base); }
+    }
+    for (const tpl of templates) {
+      const all = Object.fromEntries(Object.entries(swaps.EXERCISE_ALTERNATIVES).map(([k, v]) => [k, v[0].id]));
+      const adapted = coach.adaptTemplate(tpl, ctx({ swaps: all }));
+      const list = adapted.exercises.map((e) => e.id);
+      assert.equal(new Set(list).size, list.length, tpl.id);
+      assert.equal(list.length, coach.adaptTemplate(tpl, ctx()).exercises.length, tpl.id);
+    }
+    const legs = templates.find((t) => t.id === 'fort_corrida');
+    const swapped = coach.adaptTemplate(legs, ctx({ swaps: { agachamento_forca: 'leg_press', terra_romeno: 'nao_existe' } })).exercises;
+    assert.equal(swapped.find((e) => e.id === 'leg_press').swappedFrom.id, 'agachamento_forca');
+    assert.ok(swapped.some((e) => e.id === 'terra_romeno'));
+  });
+
+  await test('esforço segura ou sobe a meta', () => {
+    const squat = templates.find((t) => t.id === 'fort_corrida').exercises.find((e) => e.id === 'agachamento_forca');
+    const log = (reps, repsLeft) => [{ exerciseId: squat.id, repsLeft, sets: [1, 2, 3].map((n) => ({ setNumber: n, weightKg: 60, repsOrSeconds: reps, completed: true })) }];
+    assert.match(coach.strengthProgressionTip(squat, log(6)), /suba para 61,5 kg/);
+    assert.match(coach.strengthProgressionTip(squat, log(6, 0)), /repita 60 kg/);
+    assert.match(coach.strengthProgressionTip(squat, log(6, 1)), /Repita 60 kg/);
+    assert.match(coach.strengthProgressionTip(squat, log(5, 3)), /suba para 61,5 kg/);
+    assert.match(coach.strengthProgressionTip(squat, log(5, 2)), /60 kg × 6 reps/);
+  });
+
+  await test('dor gera aviso, some quando passa e não sai do aparelho', () => {
+    const day = (iso, id, pain) => ({ ...session(iso, 'fort_corrida', id), painIds: pain ? ['agachamento_forca'] : undefined });
+    const warn = (list, iso = '2026-12-10') => coach.painWarning(list, 'agachamento_forca', D(iso));
+    assert.match(warn([day('2026-12-01', 1, true)]), /01\/12/);
+    assert.match(warn([day('2026-12-01', 1, true), day('2026-12-08', 2, true)]), /médico ou fisioterapeuta/);
+    assert.equal(warn([day('2026-12-01', 1, true), day('2026-12-08', 2, false)]), null);
+    assert.equal(warn([day('2026-12-01', 1, true)], '2027-01-20'), null);
+    const s = day('2026-12-01', 1, true);
+    s.exercises[0].repsLeft = 1;
+    const st = model.normalizeState({ ...model.defaultState(), strengthHistory: [s], exerciseSwaps: { a: 'b' }, goalPts: 20 });
+    assert.deepEqual(st.strengthHistory[0].painIds, ['agachamento_forca']);
+    assert.equal(st.strengthHistory[0].exercises[0].repsLeft, 1);
+    assert.equal(st.goalPts, 20);
+    const sent = JSON.stringify(model.toRemoteAppData(st, []));
+    assert.ok(!/painIds|repsLeft|exerciseSwaps|goalPts/.test(sent));
+    const merged = model.mergeRemoteAndLocal({ ...st, lastSyncedAt: 'x' }, { tafHistory: [], tafTrainingStatus: { lastDoneDate: null }, tafAppData: JSON.parse(sent), updatedAt: null });
+    assert.deepEqual(merged.strengthHistory[0].painIds, ['agachamento_forca']);
+    assert.equal(merged.strengthHistory[0].exercises[0].repsLeft, 1);
+    assert.deepEqual(merged.exerciseSwaps, { a: 'b' });
+  });
+
+  await test('previsão exige histórico e não projeta além do observado', () => {
+    const m = (id, data, k) => sim(id, data, { barra: 4 + k, abdominal: 40 + 3 * k, impulsao: 2.05 + 0.04 * k, corrida: 2350 + 80 * k, shuttle: 13.4 - 0.2 * k });
+    const three = [m(1, '01/09/2026', 0), m(2, '01/10/2026', 1), m(3, '31/10/2026', 2)];
+    const f = (h, exam = '2026-12-30', goal = 15) => forecast.forecastExam(h, 'masculino', exam, goal);
+    assert.deepEqual(f([]), { kind: 'FALTAM_SIMULADOS', missing: 3 });
+    assert.deepEqual(f(three.slice(0, 2)), { kind: 'FALTAM_SIMULADOS', missing: 1 });
+    assert.equal(f([m(1, '01/09/2026', 0), m(2, '05/09/2026', 1), m(3, '10/09/2026', 2)]).kind, 'POUCO_TEMPO');
+    const r = f(three);
+    assert.equal(r.kind, 'PREVISAO');
+    assert.ok(r.total.low <= r.total.mid && r.total.mid <= r.total.high);
+    const bar = r.tests.find((x) => x.key === 'barra');
+    assert.ok(bar.expected > 7.9 && bar.expected <= 8.01, String(bar.expected));
+    // Prova daqui a 2 anos: a projeção para no período já observado (60 dias).
+    const far = f(three, '2028-10-31').tests.find((x) => x.key === 'barra');
+    assert.ok(Math.abs(far.expected - 8) < 0.05, String(far.expected));
+    assert.equal(r.status, 'NO_CAMINHO');
+    assert.equal(f(three, '2026-12-30', 25).status === 'NO_CAMINHO', false);
+    const flat = [1, 2, 3].map((n) => sim(n, `01/${8 + n < 10 ? '0' : ''}${8 + n}/2026`, { barra: 2, abdominal: 40, impulsao: 2.05, corrida: 2350, shuttle: 13.4 }));
+    assert.equal(f(flat).status, 'ABAIXO');
+    assert.equal(f(flat).focus, 'Barra Fixa');
+    assert.equal(forecast.forecastExam(three, 'feminino', '2026-12-30', 15).kind, 'FALTAM_SIMULADOS');
   });
 
   await test('SQL de sincronização: só usuário autenticado', () => {

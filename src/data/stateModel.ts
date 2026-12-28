@@ -51,6 +51,9 @@ export function defaultState(): TafAppState {
     pendingSync: false,
     syncedSimIds: [],
     syncedDoneDate: null,
+    exerciseSwaps: {},
+    simuladoSkippedWeek: null,
+    goalPts: 15,
   };
 }
 
@@ -173,6 +176,7 @@ export function sanitizeSessions(value: unknown): StrengthSession[] {
       totalVolumeKg: Math.max(0, num(s.totalVolumeKg)),
       dateIso: isoOrNull(s.dateIso),
       startedAtMin: numOrNull(s.startedAtMin),
+      painIds: strings(s.painIds).length ? strings(s.painIds) : undefined,
       exercises: list(s.exercises).map((e) => ({
         exerciseId: text(e.exerciseId),
         exerciseName: text(e.exerciseName, 'Exercício'),
@@ -180,6 +184,7 @@ export function sanitizeSessions(value: unknown): StrengthSession[] {
         lowerIsBetter: e.lowerIsBetter ? true : undefined,
         restSeconds: num(e.restSeconds, 60),
         cue: text(e.cue),
+        repsLeft: [0, 1, 2, 3].includes(e.repsLeft as number) ? (e.repsLeft as number) : undefined,
         sets: list(e.sets).map((set, i) => ({
           setNumber: num(set.setNumber, i + 1),
           weightKg: Math.max(0, num(set.weightKg)),
@@ -269,6 +274,11 @@ export function normalizeState(raw: unknown): TafAppState {
     pendingSync: isV1 ? true : Boolean(raw.pendingSync),
     syncedSimIds: ids(raw.syncedSimIds),
     syncedDoneDate: isoOrNull(raw.syncedDoneDate),
+    exerciseSwaps: isDict(raw.exerciseSwaps)
+      ? Object.fromEntries(Object.entries(raw.exerciseSwaps).filter((e): e is [string, string] => typeof e[1] === 'string'))
+      : {},
+    simuladoSkippedWeek: isoOrNull(raw.simuladoSkippedWeek),
+    goalPts: Math.min(25, Math.max(15, num(raw.goalPts, 15))),
   };
 }
 
@@ -501,7 +511,11 @@ export function toRemoteAppData(state: TafAppState, routineBlocks: RoutineTraini
     vdotHistory: state.vdotHistory,
     runWorkouts: state.runWorkouts,
     strengthTemplates: state.strengthTemplates,
-    strengthHistory: state.strengthHistory,
+    // Dor e esforço são dados de saúde: não saem do aparelho.
+    strengthHistory: state.strengthHistory.map(({ painIds: _pain, ...s }) => ({
+      ...s,
+      exercises: s.exercises.map(({ repsLeft: _left, ...e }) => e),
+    })),
     routineBlocks,
     weeklySplitPreset: state.weeklySplitPreset,
     preferredTrainingStartMin: state.preferredTrainingStartMin,
@@ -570,6 +584,8 @@ export function readBackup(rawJson: string, current: TafAppState, now: number): 
         ? current.preferredTrainingStartMin
         : fresh.preferredTrainingStartMin,
     examDate: fresh.examDate ?? current.examDate,
+    exerciseSwaps: { ...current.exerciseSwaps, ...fresh.exerciseSwaps },
+    goalPts: source.goalPts === undefined ? current.goalPts : fresh.goalPts,
     settingsAt: { ...current.settingsAt, vdot: now, split: now, startMin: now },
   };
   const simIds = new Set(next.tafHistory.map((s) => s.id));

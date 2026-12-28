@@ -1,5 +1,6 @@
 import { estimateRunDurationMinutes, isHardRun } from './jackDanielsPlan';
 import { findWeakestTest, parseDateToIso } from './prfTafScoring';
+import { strengthCycleWeek } from './strengthCoach';
 import { BAR_GAP_DAYS, planStrengthDays, type StrengthKind } from './strengthSchedule';
 import type {
   PlannedDaySlot,
@@ -67,7 +68,7 @@ export function daysBetween(from: string, to: string): number {
   return Math.round((utc(to) - utc(from)) / 86400000);
 }
 
-function mondayOf(iso: string): string {
+export function mondayOf(iso: string): string {
   const [y, m, d] = iso.split('-').map(Number);
   return addDaysIso(iso, -((new Date(y, m - 1, d).getDay() + 6) % 7));
 }
@@ -118,11 +119,20 @@ export interface StrengthLog {
   sessions?: StrengthSession[];
   /** Dia marcado como feito sem registro de séries. */
   markedDone?: string | null;
+  /** Segunda-feira da semana em que a pessoa dispensou o simulado. */
+  simuladoSkippedWeek?: string | null;
 }
+
+/** Intervalo mínimo desde o último simulado para a agenda sugerir outro. */
+const SIMULADO_GAP_DAYS = 21;
+/** Corridas feitas antes do primeiro simulado sugerido: é um esforço máximo. */
+const RUNS_BEFORE_SIMULADO = 3;
 
 const BAR_EXERCISE = /^(barra_|puxada_alta)/;
 
 function sessionHasBar(session: StrengthSession): boolean {
+  // Nas fichas de barra, os substitutos também cansam as costas e os braços.
+  if (['forca_barra_core', 'forca_barra_volume'].includes(session.templateId)) return true;
   return session.exercises.some((e) => BAR_EXERCISE.test(e.exerciseId) && e.sets.length > 0);
 }
 
@@ -267,15 +277,37 @@ export function buildWeeklyPlan(
   );
 
   // Dias em que já houve treino forte de verdade (mesmo fora do dia marcado na agenda).
-  const hardDates = runWorkouts
-    .filter((r) => (r.status === 'FEITO' || r.status === 'PARCIAL') && r.completedDate && isHardRun(r.prescription))
-    .map((r) => r.completedDate as string);
+  const simDates = tafHistory.map((s) => parseDateToIso(s.data) ?? '').filter(Boolean);
+  const hardDates = [
+    ...runWorkouts
+      .filter((r) => (r.status === 'FEITO' || r.status === 'PARCIAL') && r.completedDate && isHardRun(r.prescription))
+      .map((r) => r.completedDate as string),
+    ...simDates.filter((d) => d <= todayIso),
+  ];
+
+  // Simulado na semana leve do ciclo de força, no lugar da última corrida. A corrida só muda de dia.
+  const lastRunKey = split.runDays[split.runDays.length - 1];
+  const lastRunIso = dayKeyToIso[lastRunKey];
+  const runsDone = runWorkouts.filter((r) => r.status === 'FEITO' || r.status === 'PARCIAL').length;
+  const simuladoKey =
+    strengthCycleWeek(ref) === 3 &&
+    lastRunIso >= todayIso &&
+    !runAssignments[lastRunKey] &&
+    log.simuladoSkippedWeek !== dayKeyToIso.seg &&
+    (runsDone >= RUNS_BEFORE_SIMULADO || simDates.length > 0) &&
+    pendingRuns[0]?.adaptation !== 'RETORNO' &&
+    simDates.every((d) => Math.abs(daysBetween(d, lastRunIso)) >= SIMULADO_GAP_DAYS) &&
+    hardDates.every((d) => daysBetween(d, lastRunIso) >= 2) &&
+    !(examDate && examPlan && daysBetween(lastRunIso, examDate) < 14)
+      ? lastRunKey
+      : null;
   const recoveryDays = new Set<string>();
 
   let pendingCursor = 0;
   for (const dayKey of upcomingUnoccupiedRunDays) {
     const dayIso = dayKeyToIso[dayKey];
     if (examDate && examPlan && daysBetween(dayIso, examDate) < 3) continue;
+    if (dayKey === simuladoKey || simDates.includes(dayIso)) continue;
     const nextRun = pendingRuns[pendingCursor];
     if (!nextRun) break;
     // 48 h entre treinos fortes: se o último foi ontem ou hoje, este dia vira recuperação.
@@ -337,7 +369,9 @@ export function buildWeeklyPlan(
   const mondayIso = dayKeyToIso.seg;
   const offset = (iso: string) => daysBetween(mondayIso, iso);
   const sessions = (log.sessions ?? []).filter((s) => s.dateIso && s.dateIso <= todayIso);
-  const simDates = tafHistory.map((s) => parseDateToIso(s.data) ?? '').filter(Boolean);
+  const simuladoDay = simuladoKey ? [DAY_INDEX[simuladoKey]] : [];
+  /** O simulado é esforço máximo nas cinco provas: o dia seguinte é folga. */
+  const afterSimulado = new Set([...simDates.map(offset), ...simuladoDay].map((d) => d + 1));
 
   // Corridas que ainda sobram começam a semana seguinte; sem elas, assume tiros no 2º e no 3º dia.
   const nextRuns = pendingRuns.slice(pendingCursor, pendingCursor + 3);
@@ -351,6 +385,7 @@ export function buildWeeklyPlan(
       .map(([day]) => DAY_INDEX[day]),
     ...nextHard,
     ...simDates.map(offset),
+    ...simuladoDay,
     ...(examDate ? [offset(examDate)] : []),
   ];
 
@@ -369,6 +404,7 @@ export function buildWeeklyPlan(
     const [y, m, d] = markedIso.split('-').map(Number);
     const planned = buildWeeklyPlan(preset, runWorkouts, tafHistory, templates, new Date(y, m - 1, d), examDate, {
       sessions: sessions.filter((s) => (s.dateIso as string) < markedIso),
+      simuladoSkippedWeek: log.simuladoSkippedWeek,
     }).find((s) => s.dayKey === markedKey);
     markedKind =
       planned?.type === 'FORCA_BARRA'
@@ -401,9 +437,9 @@ export function buildWeeklyPlan(
     return planStrengthDays({
       freeDays: nonRunKeys
         .map((k) => DAY_INDEX[k])
-        .filter((day) => day >= fromDay && !(lockedToday && day === todayIndex) && farFromExam(day)),
+        .filter((day) => day >= fromDay && !(lockedToday && day === todayIndex) && farFromExam(day) && !afterSimulado.has(day)),
       wanted: wanted.filter((k) => !credited.has(k)),
-      barDays: [...barDone.filter(before), ...(examOffset === null ? [] : [examOffset])],
+      barDays: [...barDone.filter(before), ...simuladoDay, ...(examOffset === null ? [] : [examOffset])],
       legDays: legsDone.filter(before),
       hardRunDays,
     });
@@ -488,7 +524,9 @@ export function buildWeeklyPlan(
       dayKey,
       !farFromExam(day)
         ? 'Prova chegando: poupe energia. Mobilidade leve e sono.'
-        : day >= todayIndex && day - lastBar < BAR_GAP_DAYS
+        : afterSimulado.has(day)
+          ? 'Dia seguinte ao simulado: folga para recuperar do esforço máximo.'
+          : day >= todayIndex && day - lastBar < BAR_GAP_DAYS
           ? 'Seu último treino de barra foi há menos de 48 horas. Hoje é dia de recuperar.'
           : 'O corpo se adapta ao treino durante o descanso.'
     );
@@ -515,6 +553,25 @@ export function buildWeeklyPlan(
       const daysToExam = daysBetween(dayIso, examDate);
       if (daysToExam < 0) return restSlot(dayKey, 'Prova concluída: descanse e volte com corridas leves.');
       if (daysToExam < 3) return restSlot(dayKey, 'Véspera de prova: descanso, hidratação e sono.');
+    }
+    const simuladoDone = simDates.includes(dayIso);
+    const resolvedHere = runAssignments[dayKey]?.run.status;
+    const trainedHere = (resolvedHere && resolvedHere !== 'PENDENTE') || sessions.some((s) => s.dateIso === dayIso);
+    if (dayKey === simuladoKey || (simuladoDone && !trainedHere)) {
+      return {
+        dayKey,
+        shortLabel,
+        type: 'SIMULADO',
+        title: 'Simulado do TAF',
+        subtitle: 'As cinco provas na ordem oficial, com 5 min entre elas: barra, shuttle, impulsão, abdominal e corrida de 12 min.',
+        estimatedMin: 75,
+        linkedRunId: null,
+        linkedTemplateId: null,
+        coachReason: simuladoDone
+          ? 'Resultado registrado. As metas de barra e abdominal já usam estas marcas.'
+          : 'Esta é a semana mais leve do ciclo de força. A corrida deste dia passa para o próximo dia de corrida, sem perder a ordem.',
+        runStatus: simuladoDone ? 'FEITO' : undefined,
+      };
     }
     const isRunDay = split.runDays.includes(dayKey);
     if (isRunDay) {

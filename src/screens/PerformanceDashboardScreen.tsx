@@ -16,6 +16,7 @@ import {
 } from 'recharts';
 import { ArrowUpRight, Dumbbell, Plus, Trash2, TrendingUp } from 'lucide-react';
 import { askConfirm, showToast } from '../components/Dialogs';
+import { ExamForecastCard } from '../components/ExamForecastCard';
 import { VdotSheet } from '../components/Sheet';
 import { ActionButton, MetadataLine, SegmentedControl } from '../components/UiKit';
 import { avaliarTaf, parseDateToIso, sortSimulados } from '../domain/prfTafScoring';
@@ -42,6 +43,8 @@ function parseBrDateToTime(dateStr: string): number {
 export function PerformanceDashboardScreen({
   state,
   isDark,
+  todayIso,
+  onSetGoal,
   onLogVdot,
   onDeleteVdot,
   onCalculateVdotFromTest,
@@ -51,6 +54,8 @@ export function PerformanceDashboardScreen({
 }: {
   state: TafAppState;
   isDark: boolean;
+  todayIso: string;
+  onSetGoal: (pts: number) => void;
   onLogVdot: (vdot: number, source: 'manual' | 'teste', note?: string) => void;
   onDeleteVdot: (id: number) => void;
   onCalculateVdotFromTest: (distanceMeters: number, timeSeconds: number) => number;
@@ -412,6 +417,7 @@ export function PerformanceDashboardScreen({
 
       {/* Primary Charts Stack */}
       <div className="space-y-5">
+        <ExamForecastCard state={state} todayIso={todayIso} onSetGoal={onSetGoal} />
         {/* Chart 1: TAF Score Trends */}
         <section className="rounded-[4px] bg-white dark:bg-[#121216] border border-[#D6D2C7] dark:border-[#26262E] p-4 flex flex-col justify-between gap-4">
           <div className="space-y-3">

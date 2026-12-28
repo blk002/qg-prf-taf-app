@@ -19,14 +19,17 @@ import { parseRunWorkoutSteps } from '../domain/runStepParser';
 import {
   adaptTemplate,
   exerciseLogs,
+  painWarning,
   sessionTotalReps,
   sessionVolumeKg,
   strengthProgressionTip,
   type StrengthContext,
 } from '../domain/strengthCoach';
+import { applyAlternative, EXERCISE_ALTERNATIVES } from '../domain/exerciseSwaps';
 import { defaultPrfTemplates, isLowerBetter } from '../domain/strengthModels';
 import type {
   ExerciseLog,
+  ExerciseTemplate,
   Genero,
   ReadinessLevel,
   RoutineTrainingBlock,
@@ -44,6 +47,7 @@ import {
   buildWeeklyPlan,
   daysBetween,
   formatLocalIsoDate,
+  mondayOf,
   planForExam,
 } from '../domain/weeklyPlannerEngine';
 import {
@@ -114,6 +118,10 @@ export interface ActiveExerciseDraft {
   cue: string;
   progressionTip: string;
   sets: ActiveSetDraft[];
+  repsLeft?: number;
+  pain?: boolean;
+  painNote?: string;
+  swappedFrom?: ExerciseTemplate;
 }
 
 export interface ActiveWorkoutState {
@@ -125,6 +133,8 @@ export interface ActiveWorkoutState {
   restRemainingSeconds: number;
   restTotalSeconds: number;
   isRestRunning: boolean;
+  /** Exercícios trocados depois de marcar dor: a marca continua no registro. */
+  swappedPainIds?: string[];
 }
 
 function readKey(key: string): string | null {
@@ -193,7 +203,7 @@ function loadLive(): { workout: ActiveWorkoutState | null; guided: GuidedRunStat
     };
     const w = parsed.workout;
     const workout =
-      w && w.template?.id && Array.isArray(w.exercises)
+      w && w.template?.id && Array.isArray(w.exercises) && w.exercises.length > 0
         ? {
             ...w,
             // O tempo com o app fechado não conta como treino.
@@ -242,9 +252,45 @@ function effectiveRoutineBlocksForSync(st: TafAppState): RoutineTrainingBlock[] 
     completed,
     new Date(),
     st.examDate,
-    { sessions: st.strengthHistory, markedDone: st.tafTrainingStatus.lastDoneDate }
+    { sessions: st.strengthHistory, markedDone: st.tafTrainingStatus.lastDoneDate, simuladoSkippedWeek: st.simuladoSkippedWeek }
   );
   return [...completed, ...planned].slice(0, 60);
+}
+
+/** Exercício pronto para registrar, já com a última marca e a meta do dia. */
+function draftExercise(ex: ExerciseTemplate, history: StrengthSession[], now: Date): ActiveExerciseDraft {
+  const logs = exerciseLogs(history, ex.id);
+  const lastSets = logs[0]?.sets ?? [];
+  const timeLike = ex.isTimed || isLowerBetter(ex);
+  return {
+    exerciseId: ex.id,
+    exerciseName: ex.name,
+    isTimed: ex.isTimed,
+    lowerIsBetter: isLowerBetter(ex) || undefined,
+    target: ex.targetRepsOrTime,
+    restSeconds: ex.restSeconds,
+    cue: ex.cue,
+    progressionTip: strengthProgressionTip(ex, logs),
+    painNote: painWarning(history, ex.id, now) ?? undefined,
+    swappedFrom: ex.swappedFrom,
+    sets: Array.from({ length: ex.sets }, (_, i): ActiveSetDraft => {
+      const prevSet = lastSets[i] ?? lastSets[lastSets.length - 1];
+      const value = prevSet ? String(prevSet.repsOrSeconds).replace('.', ',') : '';
+      return {
+        setNumber: i + 1,
+        weightKgText: prevSet && prevSet.weightKg > 0 ? formatWeight(prevSet.weightKg) : '',
+        repsText: prevSet && prevSet.repsOrSeconds > 0 ? value : '',
+        previousSummary: !prevSet
+          ? '—'
+          : timeLike
+            ? `${value}s`
+            : prevSet.weightKg > 0
+              ? `${formatWeight(prevSet.weightKg)} kg × ${value}`
+              : `${value} reps`,
+        completed: false,
+      };
+    }),
+  };
 }
 
 /** Último dia com treino registrado (corrida ou força). */
@@ -696,7 +742,7 @@ export function useTafStore() {
         state.strengthTemplates,
         today,
         state.examDate,
-        { sessions: state.strengthHistory, markedDone: state.tafTrainingStatus.lastDoneDate }
+        { sessions: state.strengthHistory, markedDone: state.tafTrainingStatus.lastDoneDate, simuladoSkippedWeek: state.simuladoSkippedWeek }
       ),
     [
       state.weeklySplitPreset,
@@ -706,6 +752,7 @@ export function useTafStore() {
       state.examDate,
       state.strengthHistory,
       state.tafTrainingStatus.lastDoneDate,
+      state.simuladoSkippedWeek,
       today,
     ]
   );
@@ -769,8 +816,9 @@ export function useTafStore() {
       strengthHistory: state.strengthHistory,
       readiness: effectiveTodayReadiness,
       date: today,
+      swaps: state.exerciseSwaps,
     }),
-    [state.genero, state.tafHistory, state.strengthHistory, effectiveTodayReadiness, today]
+    [state.genero, state.tafHistory, state.strengthHistory, effectiveTodayReadiness, today, state.exerciseSwaps]
   );
   /** Ficha como será executada hoje: nível, semana do ciclo e energia do dia. */
   const previewTemplate = useCallback(
@@ -791,6 +839,14 @@ export function useTafStore() {
       })),
     [mutate]
   );
+
+  /** Dispensa o simulado sugerido nesta semana; a corrida volta para o dia dela. */
+  const skipSimulado = useCallback(
+    () => mutate((prev) => ({ ...prev, simuladoSkippedWeek: mondayOf(formatLocalIsoDate(new Date())) })),
+    [mutate]
+  );
+
+  const setGoalPts = useCallback((goalPts: number) => mutate((prev) => ({ ...prev, goalPts })), [mutate]);
 
   const setWeeklySplitPreset = useCallback(
     (preset: WeeklySplitPreset) =>
@@ -846,7 +902,7 @@ export function useTafStore() {
       prev.strengthTemplates,
       now,
       prev.examDate,
-      { sessions: prev.strengthHistory, markedDone: prev.tafTrainingStatus.lastDoneDate }
+      { sessions: prev.strengthHistory, markedDone: prev.tafTrainingStatus.lastDoneDate, simuladoSkippedWeek: prev.simuladoSkippedWeek }
     ).find((s) => s.dayKey === weekdayKey(now));
     const run = slot?.linkedRunId ? prev.runWorkouts.find((r) => r.id === slot.linkedRunId) : null;
 
@@ -1091,39 +1147,9 @@ export function useTafStore() {
         strengthHistory: st.strengthHistory,
         readiness: st.todayReadinessDate === today ? st.todayReadiness : 'NORMAL',
         date: now,
+        swaps: st.exerciseSwaps,
       });
-      const exercises: ActiveExerciseDraft[] = adapted.exercises.map((ex) => {
-        const logs = exerciseLogs(st.strengthHistory, ex.id);
-        const lastSets = logs[0]?.sets ?? [];
-        const timeLike = ex.isTimed || isLowerBetter(ex);
-        return {
-          exerciseId: ex.id,
-          exerciseName: ex.name,
-          isTimed: ex.isTimed,
-          lowerIsBetter: isLowerBetter(ex) || undefined,
-          target: ex.targetRepsOrTime,
-          restSeconds: ex.restSeconds,
-          cue: ex.cue,
-          progressionTip: strengthProgressionTip(ex, logs),
-          sets: Array.from({ length: ex.sets }, (_, i): ActiveSetDraft => {
-            const prevSet = lastSets[i] ?? lastSets[lastSets.length - 1];
-            const value = prevSet ? String(prevSet.repsOrSeconds).replace('.', ',') : '';
-            return {
-              setNumber: i + 1,
-              weightKgText: prevSet && prevSet.weightKg > 0 ? formatWeight(prevSet.weightKg) : '',
-              repsText: prevSet && prevSet.repsOrSeconds > 0 ? value : '',
-              previousSummary: !prevSet
-                ? '—'
-                : timeLike
-                  ? `${value}s`
-                  : prevSet.weightKg > 0
-                    ? `${formatWeight(prevSet.weightKg)} kg × ${value}`
-                    : `${value} reps`,
-              completed: false,
-            };
-          }),
-        };
-      });
+      const exercises = adapted.exercises.map((ex) => draftExercise(ex, st.strengthHistory, now));
       setActiveWorkout({
         template: adapted,
         startedAt: now.getTime(),
@@ -1187,7 +1213,13 @@ export function useTafStore() {
           : 'Digite as repetições da série antes de concluir.';
       }
       patchExercise(exerciseId, (sets) =>
-        sets.map((s) => (s.setNumber === setNumber ? { ...s, completed: !s.completed } : s))
+        sets.map((s) => {
+          if (s.setNumber === setNumber) return { ...s, completed: !s.completed };
+          // A série seguinte já começa com o que acabou de ser feito.
+          return !set.completed && s.setNumber > setNumber && !s.completed
+            ? { ...s, repsText: s.repsText || set.repsText, weightKgText: set.weightKgText }
+            : s;
+        })
       );
       if (!set.completed && ex.restSeconds > 0) setRest(ex.restSeconds, ex.restSeconds);
       return null;
@@ -1211,6 +1243,56 @@ export function useTafStore() {
         ];
       }),
     [patchExercise]
+  );
+
+  const patchDraft = useCallback(
+    (exerciseId: string, patch: Partial<ActiveExerciseDraft>) => {
+      const w = workoutRef.current;
+      if (!w) return;
+      setActiveWorkout({ ...w, exercises: w.exercises.map((ex) => (ex.exerciseId === exerciseId ? { ...ex, ...patch } : ex)) });
+    },
+    [setActiveWorkout]
+  );
+
+  const setActiveEffort = useCallback(
+    (exerciseId: string, repsLeft: number) => patchDraft(exerciseId, { repsLeft }),
+    [patchDraft]
+  );
+
+  const toggleActivePain = useCallback(
+    (exerciseId: string) => {
+      const ex = workoutRef.current?.exercises.find((e) => e.exerciseId === exerciseId);
+      if (ex) patchDraft(exerciseId, { pain: !ex.pain });
+    },
+    [patchDraft]
+  );
+
+  /** Troca o exercício por um equivalente, ou volta ao original da ficha. */
+  const swapActiveExercise = useCallback(
+    (exerciseId: string, toId: string, remember: boolean) => {
+      const w = workoutRef.current;
+      const draft = w?.exercises.find((e) => e.exerciseId === exerciseId);
+      if (!w || !draft || draft.sets.some((s) => s.completed)) return;
+      const base = draft.swappedFrom ?? w.template.exercises.find((e) => e.id === exerciseId);
+      if (!base || w.exercises.some((e) => e !== draft && e.exerciseId === toId)) return;
+      const choice = EXERCISE_ALTERNATIVES[base.id]?.find((a) => a.id === toId);
+      if (toId !== base.id && !choice) return;
+      const next = choice ? applyAlternative(base, choice) : base;
+      const oldPain = (w.swappedPainIds ?? []).filter((id) => id !== next.id);
+      setActiveWorkout({
+        ...w,
+        swappedPainIds: draft.pain ? [...oldPain, exerciseId] : oldPain,
+        exercises: w.exercises.map((e) =>
+          e === draft ? draftExercise(next, stateRef.current.strengthHistory, new Date()) : e
+        ),
+      });
+      if (!remember) return;
+      mutate((prev) => {
+        const { [base.id]: _old, ...rest } = prev.exerciseSwaps;
+        return { ...prev, exerciseSwaps: choice ? { ...rest, [base.id]: choice.id } : rest };
+      });
+    },
+    [mutate, setActiveWorkout]
   );
 
   const adjustRestTimer = useCallback(
@@ -1242,6 +1324,7 @@ export function useTafStore() {
         lowerIsBetter: ex.lowerIsBetter,
         restSeconds: ex.restSeconds,
         cue: ex.cue,
+        repsLeft: ex.repsLeft,
         sets: ex.sets
           .filter((s) => s.completed)
           .map((s) => ({
@@ -1262,6 +1345,9 @@ export function useTafStore() {
     const blockMinutes = Math.max(15, minutes);
     const startMin = Math.max(0, Math.min(1440 - blockMinutes, now.getHours() * 60 + now.getMinutes() - minutes));
     const id = now.getTime();
+    const painIds = [
+      ...new Set([...(active.swappedPainIds ?? []), ...active.exercises.filter((ex) => ex.pain).map((ex) => ex.exerciseId)]),
+    ];
     const session: StrengthSession = {
       id,
       templateId: active.template.id,
@@ -1273,7 +1359,11 @@ export function useTafStore() {
       exercises: logs,
       dateIso: today,
       startedAtMin: startMin,
-      plannedSets: active.exercises.reduce((acc, ex) => acc + ex.sets.length, 0),
+      plannedSets: active.exercises.reduce(
+        (acc, ex) => acc + (ex.pain ? ex.sets.filter((s) => s.completed).length : ex.sets.length),
+        0
+      ),
+      painIds: painIds.length ? painIds : undefined,
       updatedAt: id,
     };
     const block: RoutineTrainingBlock = {
@@ -1495,6 +1585,11 @@ export function useTafStore() {
     updateActiveSetInputs,
     toggleActiveSetCompleted,
     addActiveSet,
+    setActiveEffort,
+    toggleActivePain,
+    swapActiveExercise,
+    skipSimulado,
+    setGoalPts,
     adjustRestTimer,
     skipRestTimer,
     finishActiveWorkout,
