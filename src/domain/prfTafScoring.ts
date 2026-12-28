@@ -1,4 +1,113 @@
-import type { TafSimulado, WeakTestResult } from './types';
+import type { TafAvaliacao, TafSimulado, WeakTestResult } from './types';
+
+/** Regras do Edital PRF nº 1/2021, Anexo III, subitens 2.3 e 2.4. */
+export const TAF_MIN_POR_TESTE = 2;
+export const TAF_MIN_MEDIA = 3;
+export const TAF_MIN_TOTAL = TAF_MIN_MEDIA * 5;
+/** Ordem oficial das provas (subitem 11.6) e intervalo mínimo entre elas. */
+export const TAF_ORDEM = ['Barra Fixa', 'Shuttle Run', 'Impulsão', 'Abdominal', 'Corrida'] as const;
+export const TAF_INTERVALO_SEG = 5 * 60;
+
+function testScores(s: TafSimulado): [string, number][] {
+  return [
+    ['Barra Fixa', s.ptsBarra],
+    ['Shuttle Run', s.ptsShuttle],
+    ['Impulsão', s.ptsImpulsao],
+    ['Abdominal', s.ptsAbdominal],
+    ['Corrida', s.ptsCorrida],
+  ];
+}
+
+/** Aprova só com 2,00 em cada prova e média 3,00 (15 pontos no total). */
+export function avaliarTaf(sim: TafSimulado): TafAvaliacao {
+  const abaixoDoMinimo = testScores(sim)
+    .filter(([, pts]) => pts < TAF_MIN_POR_TESTE)
+    .map(([name]) => name);
+  return {
+    apto: abaixoDoMinimo.length === 0 && sim.totalPts >= TAF_MIN_TOTAL,
+    media: sim.totalPts / 5,
+    abaixoDoMinimo,
+    faltamPts: Math.max(0, TAF_MIN_TOTAL - sim.totalPts),
+  };
+}
+
+/** Frase curta com a situação do simulado. */
+export function resumoAvaliacao(sim: TafSimulado): string {
+  const a = avaliarTaf(sim);
+  if (a.apto) return `APTO · média ${a.media.toFixed(2)} (mínimo 3,00)`.replace('.', ',');
+  if (a.abaixoDoMinimo.length) return `ELIMINADO em ${a.abaixoDoMinimo.join(', ')} (mínimo de 2,0 por prova)`;
+  return `REPROVADO · faltam ${a.faltamPts.toFixed(1).replace('.', ',')} pts para os 15`;
+}
+
+/** Aceita DD/MM/AAAA e AAAA-MM-DD. Devolve AAAA-MM-DD, ou null se a data não existe. */
+export function parseDateToIso(value: string): string | null {
+  const text = String(value ?? '').trim();
+  const br = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(text);
+  const iso = /^(\d{4})-(\d{2})-(\d{2})/.exec(text);
+  const parts = br ? [br[3], br[2], br[1]] : iso ? [iso[1], iso[2], iso[3]] : null;
+  if (!parts) return null;
+  const [y, m, d] = parts.map(Number);
+  const date = new Date(y, m - 1, d);
+  if (date.getFullYear() !== y || date.getMonth() !== m - 1 || date.getDate() !== d) return null;
+  return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+}
+
+export function isoToBr(iso: string): string {
+  const [y, m, d] = iso.split('-');
+  return `${d}/${m}/${y}`;
+}
+
+/** Do mais antigo para o mais novo, pela data da prova e não pela ordem de cadastro. */
+export function sortSimulados(history: TafSimulado[]): TafSimulado[] {
+  return [...history].sort(
+    (a, b) =>
+      (parseDateToIso(a.data) ?? '').localeCompare(parseDateToIso(b.data) ?? '') || a.id - b.id
+  );
+}
+
+export interface SimuladoInput {
+  data: string;
+  genero: string;
+  barra: number | null;
+  abdominal: number | null;
+  impulsao: number | null;
+  corrida: number | null;
+  shuttle: number | null;
+}
+
+/** Lê número digitado com vírgula ou ponto. Vazio vira null; texto inválido vira NaN. */
+export function parseMark(text: string): number | null {
+  const clean = String(text ?? '').trim().replace(',', '.');
+  return clean === '' ? null : Number(clean);
+}
+
+export function validateSimulado(input: SimuladoInput, todayIso: string): string | null {
+  const iso = parseDateToIso(input.data);
+  if (!iso) return 'Data inválida. Use DD/MM/AAAA.';
+  if (iso > todayIso) return 'A data do simulado não pode ser no futuro.';
+  const check = (value: number | null, min: number, max: number, message: string) =>
+    value !== null && value !== 0 && !(value >= min && value <= max) ? message : null;
+  const wholeNumber = (value: number | null) => value === null || Number.isInteger(value);
+  if (input.impulsao !== null && input.impulsao >= 50 && input.impulsao <= 400) {
+    return `Impulsão em metros: digite ${(input.impulsao / 100).toFixed(2).replace('.', ',')}.`;
+  }
+  return (
+    (input.genero === 'feminino'
+      ? check(input.barra, 0.1, 180, 'Barra: informe os segundos, de 0 a 180.')
+      : check(input.barra, 1, 60, 'Barra: informe as repetições, de 0 a 60.') ??
+        (wholeNumber(input.barra) ? null : 'Barra: use um número inteiro.')) ??
+    check(input.abdominal, 1, 100, 'Abdominal: informe as repetições, de 0 a 100.') ??
+    (wholeNumber(input.abdominal) ? null : 'Abdominal: use um número inteiro.') ??
+    check(input.impulsao, 0.5, 4, 'Impulsão: informe em metros, de 0,50 a 4,00.') ??
+    check(input.corrida, 500, 5000, 'Corrida: informe os metros, de 500 a 5000.') ??
+    check(input.shuttle, 7, 40, 'Shuttle: informe os segundos, de 7 a 40.') ??
+    ([input.barra, input.abdominal, input.impulsao, input.corrida, input.shuttle].every(
+      (v) => v === null || v === 0
+    )
+      ? 'Preencha pelo menos uma prova.'
+      : null)
+  );
+}
 
 export function calcBarra(value: number, isMale: boolean): number {
   if (isMale) {
@@ -42,7 +151,9 @@ export function calcAbdominal(value: number, isMale: boolean): number {
   return 5;
 }
 
-export function calcImpulsao(value: number, isMale: boolean): number {
+export function calcImpulsao(rawValue: number, isMale: boolean): number {
+  // O edital só trabalha com centímetros inteiros: frações são descartadas.
+  const value = Math.floor(rawValue * 100 + 1e-6) / 100;
   if (isMale) {
     if (value <= 2.0) return 0;
     if (value <= 2.05) return 2;
@@ -117,6 +228,12 @@ export function buildSimulado(
   shuttle: number
 ): TafSimulado {
   const isMale = genero !== 'feminino';
+  const safe = (v: number) => (Number.isFinite(v) && v > 0 ? v : 0);
+  barra = safe(barra);
+  abdominal = safe(abdominal);
+  impulsao = safe(impulsao);
+  corrida = safe(corrida);
+  shuttle = safe(shuttle);
   const ptsBarra = calcBarra(barra, isMale);
   const ptsAbdominal = calcAbdominal(abdominal, isMale);
   const ptsImpulsao = calcImpulsao(impulsao, isMale);
@@ -141,36 +258,24 @@ export function buildSimulado(
   };
 }
 
+/**
+ * Prova que mais precisa de treino: a menor nota do último simulado.
+ * Quem está abaixo de 2,00 vem primeiro, porque elimina. A média desempata.
+ */
 export function findWeakestTest(history: TafSimulado[]): WeakTestResult | null {
   if (!history.length) return null;
-  const count = history.length;
-  const latest = history[history.length - 1];
-  const candidates: WeakTestResult[] = [
-    {
-      name: 'Barra Fixa',
-      averagePts: history.reduce((acc, s) => acc + s.ptsBarra, 0) / count,
-      lastPts: latest.ptsBarra,
-    },
-    {
-      name: 'Abdominal',
-      averagePts: history.reduce((acc, s) => acc + s.ptsAbdominal, 0) / count,
-      lastPts: latest.ptsAbdominal,
-    },
-    {
-      name: 'Impulsão',
-      averagePts: history.reduce((acc, s) => acc + s.ptsImpulsao, 0) / count,
-      lastPts: latest.ptsImpulsao,
-    },
-    {
-      name: 'Corrida',
-      averagePts: history.reduce((acc, s) => acc + s.ptsCorrida, 0) / count,
-      lastPts: latest.ptsCorrida,
-    },
-    {
-      name: 'Shuttle Run',
-      averagePts: history.reduce((acc, s) => acc + s.ptsShuttle, 0) / count,
-      lastPts: latest.ptsShuttle,
-    },
-  ];
-  return candidates.reduce((min, cur) => (cur.averagePts < min.averagePts ? cur : min), candidates[0]);
+  const sorted = sortSimulados(history);
+  const latest = testScores(sorted[sorted.length - 1]);
+  const all = sorted.map(testScores);
+  return latest
+    .map(([name, lastPts], i) => ({
+      name,
+      lastPts,
+      averagePts: all.reduce((acc, scores) => acc + scores[i][1], 0) / all.length,
+    }))
+    .reduce((min, cur) =>
+      cur.lastPts < min.lastPts || (cur.lastPts === min.lastPts && cur.averagePts < min.averagePts)
+        ? cur
+        : min
+    );
 }

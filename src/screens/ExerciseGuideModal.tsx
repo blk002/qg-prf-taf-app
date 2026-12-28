@@ -1,4 +1,6 @@
 import { AlertTriangle, ExternalLink, Play, X } from 'lucide-react';
+import { useBackClose } from '../components/Dialogs';
+import { useOnlineStatus } from '../data/usePWAInstall';
 import { MetadataLine } from '../components/UiKit';
 import type { ExerciseGuide } from '../domain/types';
 
@@ -9,6 +11,8 @@ export function ExerciseGuideModal({
   guide: ExerciseGuide;
   onClose: () => void;
 }) {
+  const isOnline = useOnlineStatus();
+  useBackClose(true, onClose);
   const youtubeSearchUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(
     guide.youtubeQuery
   )}`;
@@ -20,17 +24,24 @@ export function ExerciseGuideModal({
     : null;
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
-      <div className="w-full max-w-lg bg-white dark:bg-[#121216] border border-[#D6D2C7] dark:border-[#26262E] rounded-t-[6px] sm:rounded-[6px] p-5 sm:p-6 space-y-5 safe-bottom max-h-[92dvh] overflow-y-auto shadow-2xl">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={guide.title}
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+      className="fixed inset-0 z-[60] bg-black/75 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
+      <div className="w-full max-w-lg bg-white dark:bg-[#121216] border border-[#D6D2C7] dark:border-[#26262E] rounded-t-[6px] sm:rounded-[6px] p-5 sm:p-6 space-y-5 sheet-bottom max-h-[92dvh] overflow-y-auto shadow-2xl">
         <div className="sm:hidden w-10 h-1 rounded-full bg-[#D6D2C7] dark:bg-[#2E2E38] mx-auto -mt-1 mb-1" />
 
         <div className="flex items-start justify-between gap-3">
           <div>
-            <MetadataLine items={['GUIA TÉCNICO', 'EXECUÇÃO TAF']} />
+            <MetadataLine items={['COMO FAZER']} />
             <h2 className="font-display text-3xl font-extrabold uppercase text-[#111114] dark:text-[#F5F4EF] mt-1 leading-tight">
               {guide.title}
             </h2>
-            <p className="text-xs font-mono font-semibold text-[#CA8A04] dark:text-[#EAB308] mt-1">
+            <p className="text-xs font-mono font-semibold text-[#8F6204] dark:text-[#EAB308] mt-1">
               {guide.muscles}
             </p>
           </div>
@@ -45,7 +56,9 @@ export function ExerciseGuideModal({
         </div>
 
         <div className="w-full rounded-[4px] overflow-hidden border border-[#D6D2C7] dark:border-[#26262E] bg-black">
-          {embedVideoUrl ? (
+          {!isOnline ? (
+            <p className="p-6 text-center text-sm text-[#C4C4CC]">Sem internet: o vídeo não abre, mas o passo a passo está abaixo.</p>
+          ) : embedVideoUrl ? (
             <iframe
               title={`Vídeo: ${guide.title}`}
               src={embedVideoUrl}
@@ -80,7 +93,7 @@ export function ExerciseGuideModal({
             className="min-h-[44px] rounded-[4px] bg-[#EAB308] hover:bg-[#FACC15] text-[#0A0A0C] text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors"
           >
             <Play className="w-3.5 h-3.5 fill-current" />
-            <span>YouTube</span>
+            <span>Buscar no YouTube</span>
           </a>
           <a
             href={youtubeShortsUrl}
@@ -89,7 +102,7 @@ export function ExerciseGuideModal({
             className="min-h-[44px] rounded-[4px] border border-[#D6D2C7] dark:border-[#2E2E38] bg-[#F3F1EC] dark:bg-[#1A1A20] hover:bg-[#EAE7DF] dark:hover:bg-[#24242C] text-[#111114] dark:text-[#F5F4EF] text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors"
           >
             <ExternalLink className="w-3.5 h-3.5 text-[#6B6B76] dark:text-[#8A8A96]" />
-            <span>Shorts Rápido</span>
+            <span>Vídeos curtos</span>
           </a>
         </div>
 
@@ -112,7 +125,7 @@ export function ExerciseGuideModal({
                 key={i}
                 className="flex items-start gap-3 text-sm text-[#111114] dark:text-[#F5F4EF] leading-relaxed"
               >
-                <span className="font-mono text-xs font-bold text-[#CA8A04] dark:text-[#EAB308] shrink-0 mt-0.5 tabular-nums">
+                <span className="font-mono text-xs font-bold text-[#8F6204] dark:text-[#EAB308] shrink-0 mt-0.5 tabular-nums">
                   {String(i + 1).padStart(2, '0')}.
                 </span>
                 <span>{step}</span>
@@ -124,7 +137,7 @@ export function ExerciseGuideModal({
         <div className="rounded-[4px] bg-[#FEF2F2] dark:bg-[#EF4444]/10 border border-[#FECACA] dark:border-[#EF4444]/30 p-4 space-y-2">
           <div className="flex items-center gap-2 text-[#B91C1C] dark:text-[#EF4444] text-xs font-bold">
             <AlertTriangle className="w-4 h-4 shrink-0" />
-            <span>Erros que reprovam ou lesionam</span>
+            <span>Erros comuns</span>
           </div>
           <ul className="space-y-1 text-xs sm:text-sm text-[#7F1D1D] dark:text-[#FCA5A5] list-disc list-inside">
             {guide.commonMistakes.map((err, i) => (

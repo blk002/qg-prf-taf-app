@@ -1,7 +1,15 @@
 import type { VdotPaces } from './types';
 
+export const VDOT_MIN = 20;
+export const VDOT_MAX = 65;
+
+export function clampVdot(value: number): number {
+  if (!Number.isFinite(value)) return 34;
+  return Math.min(VDOT_MAX, Math.max(VDOT_MIN, Math.round(value)));
+}
+
 export function calculateVdot(distanceMeters: number, timeSeconds: number): number {
-  if (distanceMeters <= 0 || timeSeconds <= 0) return 34;
+  if (!(distanceMeters > 0) || !(timeSeconds > 0)) return 34;
   const timeMin = timeSeconds / 60;
   const velocity = distanceMeters / timeMin;
   const vo2 = -4.6 + 0.182258 * velocity + 0.000104 * velocity * velocity;
@@ -9,18 +17,71 @@ export function calculateVdot(distanceMeters: number, timeSeconds: number): numb
     0.8 +
     0.1894393 * Math.exp(-0.012778 * timeMin) +
     0.2989558 * Math.exp(-0.1932605 * timeMin);
-  return Math.min(85, Math.max(20, vo2 / fraction));
+  return Math.min(85, Math.max(VDOT_MIN, vo2 / fraction));
 }
 
-function secondsPerKmForFraction(vdot: number, fractionOfVdot: number): number {
-  const targetVo2 = vdot * fractionOfVdot;
+/** Confere se um teste de corrida faz sentido. Devolve o erro ou null. */
+export function validateRunTest(distanceMeters: number, timeSeconds: number): string | null {
+  if (!Number.isFinite(distanceMeters) || distanceMeters < 800 || distanceMeters > 42200) {
+    return 'Informe a distância em metros, entre 800 e 42200.';
+  }
+  if (!Number.isFinite(timeSeconds) || timeSeconds < 120 || timeSeconds > 6 * 3600) {
+    return 'Informe o tempo do teste (mínimo de 2 minutos).';
+  }
+  const secPerKm = timeSeconds / (distanceMeters / 1000);
+  if (secPerKm < 140) return 'Ritmo rápido demais para ser real. Confira distância e tempo.';
+  if (secPerKm > 900) return 'Ritmo de caminhada. Confira distância e tempo.';
+  return null;
+}
+
+function paceForFraction(vdot: number, fraction: number): number {
   const a = 0.000104;
   const b = 0.182258;
-  const c = -(4.6 + targetVo2);
-  const discriminant = Math.max(0, b * b - 4 * a * c);
-  const velocityMPerMin = (-b + Math.sqrt(discriminant)) / (2 * a);
-  const secPerKm = (1000 / velocityMPerMin) * 60;
-  return Math.round(secPerKm);
+  const c = -(4.6 + vdot * fraction);
+  const velocity = (-b + Math.sqrt(b * b - 4 * a * c)) / (2 * a);
+  return 60000 / velocity;
+}
+
+/** Ritmo de maratona previsto (s/km), achado por busca na própria fórmula do VDOT. */
+function marathonPace(vdot: number): number {
+  let fast = 6000;
+  let slow = 40000;
+  while (slow - fast > 0.5) {
+    const mid = (fast + slow) / 2;
+    if (calculateVdot(42195, mid) > vdot) fast = mid;
+    else slow = mid;
+  }
+  return fast / 42.195;
+}
+
+type Zone = 'E_FAST' | 'E_SLOW' | 'M' | 'T' | 'I' | 'R';
+
+/**
+ * Ritmo de cada zona em s/km. As frações foram ajustadas à calculadora oficial V.O2.
+ * Abaixo de VDOT 39 a calculadora usa um VDOT corrigido (2/3 do valor + 13).
+ */
+export function zonePace(zone: Zone, vdot: number): number {
+  const corrected = vdot < 39 ? (vdot * 2) / 3 + 13 : vdot;
+  const middle = (corrected + vdot) / 2;
+  switch (zone) {
+    case 'E_FAST':
+      return paceForFraction(corrected, 0.7);
+    case 'E_SLOW':
+      return paceForFraction(corrected, 0.62);
+    case 'M':
+      return marathonPace(vdot);
+    case 'T':
+      return paceForFraction(middle, 0.88);
+    case 'I':
+      return paceForFraction(corrected, 0.975);
+    default:
+      // Em VDOT muito baixo as duas curvas se cruzam; o tiro curto nunca é mais lento que o longo.
+      return Math.min(paceForFraction(middle, 1.06), paceForFraction(corrected, 0.975) * 0.98);
+  }
+}
+
+export function secondsForDistance(meters: number, zone: Zone, vdot: number): number {
+  return Math.round((zonePace(zone, clampVdot(vdot)) * meters) / 1000);
 }
 
 export function formatSec(totalSeconds: number): string {
@@ -31,49 +92,22 @@ export function formatSec(totalSeconds: number): string {
 }
 
 export function pacesForVdot(rawVdot: number): VdotPaces {
-  const vdot = Math.min(65, Math.max(30, Math.round(rawVdot)));
-  if (vdot === 34) {
-    return {
-      vdot: 34,
-      easyRange: '6:45–7:31/km',
-      moderateRange: '6:30–6:50/km',
-      rep200: '1:00',
-      rep300: '1:30',
-      rep400: '2:00',
-      rep600: '3:00',
-      interval800: '4:16',
-      thresholdMile: '9:20',
-      thresholdKm: '5:48/km',
-    };
-  }
-
-  const easySlowSecPerKm = secondsPerKmForFraction(vdot, 0.59);
-  const easyFastSecPerKm = secondsPerKmForFraction(vdot, 0.68);
-  const modSlowSecPerKm = Math.max(easyFastSecPerKm, easyFastSecPerKm + 5);
-  const modFastSecPerKm = Math.max(180, easyFastSecPerKm - 15);
-
-  const thresholdSecPerKm = secondsPerKmForFraction(vdot, 0.88);
-  const thresholdMileSec = Math.round(thresholdSecPerKm * 1.60934);
-
-  const intervalSecPerKm = secondsPerKmForFraction(vdot, 0.985);
-  const interval800Sec = Math.round(intervalSecPerKm * 0.8);
-
-  const repSecPerKm = secondsPerKmForFraction(vdot, 1.07);
-  const rep400Sec = Math.round(repSecPerKm * 0.4);
-  const rep200Sec = Math.round(rep400Sec * 0.5);
-  const rep300Sec = Math.round(rep400Sec * 0.75);
-  const rep600Sec = Math.round(rep400Sec * 1.5);
-
+  const vdot = clampVdot(rawVdot);
+  const easyFastSec = Math.round(zonePace('E_FAST', vdot));
+  const easySlowSec = Math.round(zonePace('E_SLOW', vdot));
+  const rep = (m: number) => formatSec(secondsForDistance(m, 'R', vdot));
   return {
     vdot,
-    easyRange: `${formatSec(easyFastSecPerKm)}–${formatSec(easySlowSecPerKm)}/km`,
-    moderateRange: `${formatSec(modFastSecPerKm)}–${formatSec(modSlowSecPerKm)}/km`,
-    rep200: formatSec(rep200Sec),
-    rep300: formatSec(rep300Sec),
-    rep400: formatSec(rep400Sec),
-    rep600: formatSec(rep600Sec),
-    interval800: formatSec(interval800Sec),
-    thresholdMile: formatSec(thresholdMileSec),
-    thresholdKm: `${formatSec(thresholdSecPerKm)}/km`,
+    easyFastSec,
+    easySlowSec,
+    easyRange: `${formatSec(easyFastSec)}–${formatSec(easySlowSec)}/km`,
+    moderateRange: `${formatSec(zonePace('M', vdot))}/km`,
+    rep200: rep(200),
+    rep300: rep(300),
+    rep400: rep(400),
+    rep600: rep(600),
+    interval800: formatSec(secondsForDistance(800, 'I', vdot)),
+    thresholdMile: formatSec(secondsForDistance(1609.34, 'T', vdot)),
+    thresholdKm: `${formatSec(zonePace('T', vdot))}/km`,
   };
 }

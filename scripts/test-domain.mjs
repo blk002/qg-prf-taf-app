@@ -1,160 +1,585 @@
 import assert from 'node:assert/strict';
-import { readFileSync, rmSync, mkdirSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
 
 const tmpDir = resolve('.tmp-test-out');
 mkdirSync(tmpDir, { recursive: true });
 
+let passed = 0;
+const failures = [];
+async function test(name, fn) {
+  try {
+    await fn();
+    passed += 1;
+  } catch (err) {
+    failures.push(name);
+    console.error(`FALHOU: ${name}\n  ${err.message}\n`);
+  }
+}
+
+const modules = [
+  'domain/prfTafScoring',
+  'domain/vdotCalculator',
+  'domain/jackDanielsPlan',
+  'domain/runStepParser',
+  'domain/weeklyPlannerEngine',
+  'domain/exerciseGuides',
+  'domain/strengthModels',
+  'domain/strengthCoach',
+  'domain/tafCoachEngine',
+  'domain/liveTimers',
+  'data/stateModel',
+];
+
 try {
   await build({
-    entryPoints: [
-      'src/domain/prfTafScoring.ts',
-      'src/domain/vdotCalculator.ts',
-      'src/domain/jackDanielsPlan.ts',
-      'src/domain/runStepParser.ts',
-      'src/domain/weeklyPlannerEngine.ts',
-      'src/domain/exerciseGuides.ts',
-      'src/domain/strengthModels.ts',
-    ],
+    entryPoints: modules.map((m) => `src/${m}.ts`),
     outdir: tmpDir,
+    outbase: 'src',
     bundle: true,
     format: 'esm',
     platform: 'node',
-    logLevel: 'silent',
+    logLevel: 'error',
+  });
+  const [scoring, vdot, jd, parser, planner, guides, strength, coach, taf, live, model] = await Promise.all(
+    modules.map((m) => import(pathToFileURL(resolve(tmpDir, `${m}.js`)).href))
+  );
+
+  const { buildSimulado } = scoring;
+  const sim = (id, data, over = {}) => {
+    const v = { genero: 'masculino', barra: 9, abdominal: 45, impulsao: 2.4, corrida: 2800, shuttle: 11, ...over };
+    return { ...buildSimulado(id, data, v.genero, v.barra, v.abdominal, v.impulsao, v.corrida, v.shuttle), ...over.extra };
+  };
+  const templates = strength.defaultPrfTemplates();
+  const plan = jd.defaultJackDanielsWorkouts(34);
+  const D = (iso) => {
+    const [y, m, d] = iso.split('-').map(Number);
+    return new Date(y, m - 1, d, 10);
+  };
+  const byDay = (week) => Object.fromEntries(week.map((s) => [s.dayKey, s]));
+  const done = (runs, id, date, status = 'FEITO') =>
+    runs.map((r) => (r.id === id ? { ...r, status, completedDate: date } : r));
+
+  // ---------------------------------------------------------------- TAF
+  await test('tabelas de pontuação', () => {
+    assert.equal(scoring.calcBarra(2, true), 0);
+    assert.equal(scoring.calcBarra(3, true), 2);
+    assert.equal(scoring.calcBarra(9, true), 5);
+    assert.equal(sim(1, '23/11/2026', { genero: 'feminino', barra: 16, abdominal: 33, impulsao: 1.6, corrida: 2350, shuttle: 14 }).totalPts, 12.5);
   });
 
-  const scoring = await import(`file://${resolve(tmpDir, 'prfTafScoring.js')}`);
-  const vdot = await import(`file://${resolve(tmpDir, 'vdotCalculator.js')}`);
-  const jd = await import(`file://${resolve(tmpDir, 'jackDanielsPlan.js')}`);
-  const parser = await import(`file://${resolve(tmpDir, 'runStepParser.js')}`);
-  const planner = await import(`file://${resolve(tmpDir, 'weeklyPlannerEngine.js')}`);
-  const guides = await import(`file://${resolve(tmpDir, 'exerciseGuides.js')}`);
-  const strength = await import(`file://${resolve(tmpDir, 'strengthModels.js')}`);
+  await test('12 pontos não aprovam; é preciso 15 e 2,00 em cada prova', () => {
+    const base = { ptsBarra: 3, ptsAbdominal: 3, ptsImpulsao: 3, ptsCorrida: 3, ptsShuttle: 3, totalPts: 15 };
+    assert.equal(scoring.avaliarTaf(base).apto, true);
+    assert.equal(scoring.avaliarTaf({ ...base, ptsBarra: 0, totalPts: 12 }).apto, false);
+    const strongButOut = { ...base, ptsBarra: 0, ptsAbdominal: 5, ptsCorrida: 5, ptsShuttle: 5, totalPts: 18 };
+    assert.equal(scoring.avaliarTaf(strongButOut).apto, false);
+    assert.deepEqual(scoring.avaliarTaf(strongButOut).abaixoDoMinimo, ['Barra Fixa']);
+    assert.equal(scoring.avaliarTaf({ ...base, ptsBarra: 2, totalPts: 14 }).faltamPts, 1);
+    assert.match(scoring.resumoAvaliacao(base), /APTO · média 3,00 \(mínimo 3,00\)/);
+  });
 
-  // 1. PRF Scoring
-  assert.equal(scoring.calcBarra(2, true), 0);
-  assert.equal(scoring.calcBarra(3, true), 2);
-  assert.equal(scoring.calcBarra(9, true), 5);
-  const simF = scoring.buildSimulado(1, '23/11/2026', 'feminino', 16, 33, 1.6, 2350, 14.0);
-  assert.equal(simF.totalPts, 12.5);
-  assert.equal(scoring.findWeakestTest([simF])?.name, 'Impulsão');
+  await test('valores inválidos não viram NaN', () => {
+    assert.equal(Number.isFinite(sim(1, '01/01/2026', { barra: NaN, corrida: NaN }).totalPts), true);
+  });
 
-  // 2. VDOT Calculator
-  assert.equal(Math.round(vdot.calculateVdot(3050, 16 * 60 + 22)), 34);
-  const p34 = vdot.pacesForVdot(34);
-  assert.equal(p34.easyRange, '6:45–7:31/km');
-  assert.equal(p34.rep400, '2:00');
-  assert.equal(p34.thresholdKm, '5:48/km');
+  await test('impulsão descarta fração de centímetro', () => {
+    assert.equal(scoring.calcImpulsao(2.1199, true), scoring.calcImpulsao(2.11, true));
+    for (let cm = 100; cm <= 320; cm++) {
+      assert.equal(scoring.calcImpulsao(cm / 100, true), scoring.calcImpulsao(cm / 100 + 0.004, true), `${cm} cm`);
+    }
+  });
 
-  // 3. Jack Daniels 54 workouts
-  const plan = jd.defaultJackDanielsWorkouts();
-  assert.equal(plan.length, 54);
-  assert.equal(plan.filter((w) => w.status === 'FEITO').length, 4);
-  assert.equal(plan.filter((w) => w.status === 'PARCIAL').length, 1);
-  assert.equal(plan.filter((w) => w.status === 'PULADO').length, 1);
-  assert.equal(plan.filter((w) => w.status === 'PENDENTE').length, 48);
-  assert.equal(plan.find((w) => w.status === 'PENDENTE')?.id, 'II-9-Q1');
+  await test('simulados ordenados pela data da prova', () => {
+    const list = [sim(9, '01/02/2026'), sim(10, '2025-12-31'), sim(11, '15/01/2026')];
+    assert.deepEqual(scoring.sortSimulados(list).map((s) => s.id), [10, 11, 9]);
+  });
 
-  // 4. Run Step Parser
-  const q2 = plan.find((w) => w.id === 'II-7-Q2');
-  const steps = parser.parseRunWorkoutSteps(q2, p34);
-  assert.equal(steps.length, 18);
-  assert.equal(steps.filter((s) => s.type === 'WORK').length, 8);
+  await test('prova mais fraca vem do último simulado', () => {
+    const old = sim(1, '01/01/2026', { barra: 0 });
+    const latest = sim(2, '01/06/2026', { shuttle: 14.5 });
+    assert.equal(scoring.findWeakestTest([latest, old]).name, 'Shuttle Run');
+    assert.equal(scoring.findWeakestTest([]), null);
+  });
 
-  // 5. Weekly Planner + Planned Routine Blocks
-  const templates = strength.defaultPrfTemplates();
+  await test('validação do simulado', () => {
+    const ok = { data: '01/12/2026', genero: 'masculino', barra: 8, abdominal: 40, impulsao: 2.2, corrida: 2500, shuttle: 11.8 };
+    const v = (over) => scoring.validateSimulado({ ...ok, ...over }, '2026-12-25');
+    assert.equal(v({}), null);
+    assert.match(v({ data: '31/02/2026' }), /Data inválida/);
+    assert.match(v({ data: '26/12/2026' }), /futuro/);
+    assert.match(v({ impulsao: 220 }), /2,20/);
+    assert.match(v({ corrida: 25 }), /Corrida/);
+    assert.match(v({ barra: 7.5 }), /inteiro/);
+    assert.match(v({ shuttle: NaN }), /Shuttle/);
+    assert.equal(v({ barra: 0 }), null);
+    assert.match(v({ barra: null, abdominal: null, impulsao: null, corrida: null, shuttle: null }), /pelo menos/);
+    assert.equal(scoring.parseMark('11,85'), 11.85);
+    assert.equal(scoring.parseMark(''), null);
+  });
 
-  // 5a. On Monday (2026-11-23), all 3 runs Q1/Q2/Q3 are scheduled across Seg/Qua/Sex (6 training days total)
-  const mondayRef = new Date(2026, 10, 23);
-  const mondayPlan = planner.buildWeeklyPlan('SEG_QUA_SEX', plan, [], templates, mondayRef);
-  assert.equal(mondayPlan.find((d) => d.dayKey === 'seg')?.linkedRunId, 'II-9-Q1');
-  assert.equal(mondayPlan.find((d) => d.dayKey === 'qua')?.linkedRunId, 'II-9-Q2');
-  assert.equal(mondayPlan.find((d) => d.dayKey === 'sex')?.linkedRunId, 'II-9-Q3');
+  await test('dica do shuttle leva mesmo ao próximo ponto', () => {
+    for (let t = 1099; t < 1450; t += 3) {
+      const s = sim(1, '01/01/2026', { shuttle: t / 100 });
+      const tip = taf.analyzeNextPointGain([s]);
+      if (tip?.testName !== 'Shuttle Run') continue;
+      const target = Number(/(\d+[.,]\d+) s/.exec(tip.actionTip)?.[1].replace(',', '.'));
+      assert.ok(scoring.calcShuttle(target, true) > s.ptsShuttle, `${t / 100} → ${tip.actionTip}`);
+    }
+  });
 
-  const plannedAllMonday = planner.buildPlannedRoutineBlocks(
-    'SEG_QUA_SEX',
-    plan,
-    [],
-    templates,
-    390,
-    [],
-    mondayRef
-  );
-  assert.equal(plannedAllMonday.length, 6);
-  assert.ok(
-    plannedAllMonday.every((b) => b.isPlanned && b.source === 'taf_app' && b.category === 'training')
-  );
+  // ------------------------------------------------------------- Corrida
+  const sec = (label) => {
+    const [m, s] = label.split(':').map(Number);
+    return m * 60 + s;
+  };
 
-  // 5b. On Wednesday (2026-11-25), if Q1 was NOT completed on Monday, today (Qua) MUST prescribe Q1 (not Q2)
-  const wedRef = new Date(2026, 10, 25);
-  const wedPlanMissedQ1 = planner.buildWeeklyPlan('SEG_QUA_SEX', plan, [], templates, wedRef);
-  assert.equal(wedPlanMissedQ1.find((d) => d.dayKey === 'seg')?.type, 'CORRIDA_REAGENDADA');
-  assert.equal(wedPlanMissedQ1.find((d) => d.dayKey === 'seg')?.linkedRunId, null);
-  assert.equal(wedPlanMissedQ1.find((d) => d.dayKey === 'qua')?.linkedRunId, 'II-9-Q1');
-  assert.equal(wedPlanMissedQ1.find((d) => d.dayKey === 'qua')?.type, 'CORRIDA_Q1');
-  assert.equal(wedPlanMissedQ1.find((d) => d.dayKey === 'qua')?.isRescheduled, true);
-  assert.equal(wedPlanMissedQ1.find((d) => d.dayKey === 'sex')?.linkedRunId, 'II-9-Q2');
+  await test('ritmos perto da calculadora oficial', () => {
+    assert.equal(Math.round(vdot.calculateVdot(3050, 16 * 60 + 22)), 34);
+    // Tabela de Daniels para VDOT 50: limiar 4:15/km, tiro de 400 m em ~1:27, 800 m em ~3:07.
+    const p = vdot.pacesForVdot(50);
+    assert.ok(Math.abs(sec(p.thresholdKm.replace('/km', '')) - 255) <= 3, p.thresholdKm);
+    assert.ok(Math.abs(sec(p.rep400) - 87) <= 2, p.rep400);
+    assert.ok(Math.abs(sec(p.interval800) - 187) <= 4, p.interval800);
+  });
 
-  // 5c. On Wednesday (2026-11-25), once Q1 IS completed on Monday, today (Qua) advances to Q2
-  const planWithQ1Done = plan.map((w) =>
-    w.id === 'II-9-Q1' ? { ...w, status: 'FEITO', completedDate: '2026-11-23' } : w
-  );
-  const wedPlanQ1Done = planner.buildWeeklyPlan('SEG_QUA_SEX', planWithQ1Done, [], templates, wedRef);
-  assert.equal(wedPlanQ1Done.find((d) => d.dayKey === 'seg')?.linkedRunId, 'II-9-Q1');
-  assert.equal(wedPlanQ1Done.find((d) => d.dayKey === 'qua')?.linkedRunId, 'II-9-Q2');
-  assert.equal(wedPlanQ1Done.find((d) => d.dayKey === 'qua')?.isRescheduled, false);
-  assert.equal(wedPlanQ1Done.find((d) => d.dayKey === 'sex')?.linkedRunId, 'II-9-Q3');
+  await test('ritmos sempre aceleram com o VDOT e respeitam a ordem das zonas', () => {
+    for (let v = 21; v <= 65; v++) {
+      const a = vdot.pacesForVdot(v - 1);
+      const b = vdot.pacesForVdot(v);
+      assert.ok(b.easyFastSec <= a.easyFastSec && sec(b.rep400) <= sec(a.rep400), `VDOT ${v}`);
+      const t = sec(b.thresholdKm.replace('/km', ''));
+      assert.ok(b.easySlowSec > b.easyFastSec && b.easyFastSec > t, `VDOT ${v}`);
+      assert.ok(t > sec(b.interval800) / 0.8 && sec(b.interval800) / 0.8 > sec(b.rep400) / 0.4, `VDOT ${v}`);
+    }
+  });
 
-  // 5d. On Wednesday (2026-11-25), if Q1 was completed TODAY, Qua keeps showing Q1 as done and Sex gets Q2
-  const planWithQ1DoneToday = plan.map((w) =>
-    w.id === 'II-9-Q1' ? { ...w, status: 'FEITO', completedDate: '2026-11-25' } : w
-  );
-  const wedPlanQ1Today = planner.buildWeeklyPlan(
-    'SEG_QUA_SEX',
-    planWithQ1DoneToday,
-    [],
-    templates,
-    wedRef
-  );
-  assert.equal(wedPlanQ1Today.find((d) => d.dayKey === 'qua')?.linkedRunId, 'II-9-Q1');
-  assert.equal(wedPlanQ1Today.find((d) => d.dayKey === 'qua')?.runStatus, 'FEITO');
-  assert.equal(wedPlanQ1Today.find((d) => d.dayKey === 'sex')?.linkedRunId, 'II-9-Q2');
+  await test('teste de corrida impossível é recusado', () => {
+    assert.equal(vdot.validateRunTest(2400, 720), null);
+    for (const [d, t] of [[2.4, 720], [2400, 12], [NaN, 720], [2400, 0], [5000, 600]]) {
+      assert.equal(typeof vdot.validateRunTest(d, t), 'string', `${d} m em ${t} s`);
+    }
+  });
 
-  const plannedRemaining = planner.buildPlannedRoutineBlocks(
-    'SEG_QUA_SEX',
-    plan,
-    [],
-    templates,
-    390,
-    [
-      {
-        id: 'taf_run_II-9-Q1',
-        dayKey: 'seg',
-        dateIso: '2026-11-23',
-        label: 'Corrida Sem 9 · Q1',
-        startMin: 400,
-        endMin: 460,
-        durationMin: 60,
-        note: '60 min',
-        category: 'training',
-        source: 'taf_app',
-        isPlanned: false,
-      },
-    ],
-    mondayRef
-  );
-  assert.equal(plannedRemaining.length, 5);
+  await test('plano tem 54 treinos pendentes, sem marcador sobrando', () => {
+    for (const v of [20, 25, 30, 34, 45, 65]) {
+      const runs = jd.defaultJackDanielsWorkouts(v);
+      assert.equal(runs.length, 54);
+      assert.ok(runs.every((r) => r.status === 'PENDENTE' && !r.prescription.includes('@')), `VDOT ${v}`);
+    }
+  });
 
-  // 6. Exercise Guides (20/20)
-  const allEx = templates.flatMap((t) => t.exercises);
-  assert.equal(allEx.length, 20);
-  assert.equal(guides.ExerciseGuides.all().length, 20);
+  await test('todo treino é entendido por inteiro em qualquer VDOT', () => {
+    for (const v of [20, 25, 30, 34, 45, 65]) {
+      for (const run of jd.defaultJackDanielsWorkouts(v)) {
+        const steps = parser.parseRunWorkoutSteps(run, vdot.pacesForVdot(v));
+        assert.ok(steps.length > 0 && steps.every((s) => s.durationSeconds > 0), run.id);
+        assert.ok(!steps.some((s) => s.title.includes(parser.UNKNOWN_STEP_PREFIX)), `${run.id}: ${run.prescription}`);
+      }
+    }
+  });
 
-  // Sanity check SQL file exists
-  assert.ok(readFileSync('supabase/taf_sync_rpc.sql', 'utf8').includes('sync_taf_payload'));
+  await test('número de tiros do guiado bate com o texto', () => {
+    const q2 = plan.find((w) => w.id === 'II-7-Q2');
+    const steps = parser.parseRunWorkoutSteps(q2, vdot.pacesForVdot(34));
+    assert.equal(steps.filter((s) => s.type === 'WORK').length, 8);
+    const series = plan.find((w) => w.id === 'IV-23-Q2');
+    const work = parser.parseRunWorkoutSteps(series, vdot.pacesForVdot(34)).filter((s) => s.type === 'WORK');
+    assert.equal(work.length, 10); // 2 × (1 milha + 4 tiros)
+  });
 
-  console.log('ALL_DOMAIN_TESTS_PASSED (6/6 suites)');
+  await test('mudar o VDOT muda os treinos pendentes e preserva os feitos', () => {
+    const runs = done(plan, 'II-7-Q2', '2026-10-14');
+    const next = jd.refreshPlan(runs, 45);
+    assert.equal(next.find((r) => r.id === 'II-7-Q2').prescription, plan.find((r) => r.id === 'II-7-Q2').prescription);
+    assert.notEqual(next.find((r) => r.id === 'II-8-Q2').prescription, plan.find((r) => r.id === 'II-8-Q2').prescription);
+  });
+
+  await test('treino desconhecido aparece no guiado em vez de sumir', () => {
+    const steps = parser.parseRunWorkoutSteps({ prescription: '10 min + subir escada + 10 min' }, vdot.pacesForVdot(40));
+    assert.equal(steps.length, 3);
+    assert.ok(steps[1].title.includes('subir escada'));
+  });
+
+  await test('perda por parada segue a tabela de Daniels', () => {
+    assert.equal(jd.detrainingFactor(5), 1);
+    assert.ok(Math.abs(jd.detrainingFactor(28) - 0.931) < 0.001);
+    assert.equal(jd.detrainingFactor(200), 0.8);
+    assert.deepEqual([5, 10, 14, 28].map(jd.comebackRunCount), [0, 1, 3, 6]);
+  });
+
+  // -------------------------------------------------------------- Agenda
+  await test('segunda distribui os três treinos da semana', () => {
+    const w = byDay(planner.buildWeeklyPlan('SEG_QUA_SEX', plan, [], templates, D('2026-11-23')));
+    assert.deepEqual([w.seg.linkedRunId, w.qua.linkedRunId, w.sex.linkedRunId], ['II-7-Q1', 'II-7-Q2', 'II-7-Q3']);
+    const blocks = planner.buildPlannedRoutineBlocks('SEG_QUA_SEX', plan, [], templates, 390, [], D('2026-11-23'));
+    assert.equal(blocks.length, 6);
+    assert.ok(blocks.every((b) => b.isPlanned && b.id.endsWith('_390')));
+  });
+
+  await test('treino perdido é reagendado, treino feito avança', () => {
+    const missed = byDay(planner.buildWeeklyPlan('SEG_QUA_SEX', plan, [], templates, D('2026-11-25')));
+    assert.equal(missed.seg.type, 'CORRIDA_REAGENDADA');
+    assert.equal(missed.qua.linkedRunId, 'II-7-Q1');
+    const ok = byDay(
+      planner.buildWeeklyPlan('SEG_QUA_SEX', done(plan, 'II-7-Q1', '2026-11-23'), [], templates, D('2026-11-25'))
+    );
+    assert.equal(ok.qua.linkedRunId, 'II-7-Q2');
+    const today = byDay(
+      planner.buildWeeklyPlan('SEG_QUA_SEX', done(plan, 'II-7-Q1', '2026-11-25'), [], templates, D('2026-11-25'))
+    );
+    assert.equal(today.qua.runStatus, 'FEITO');
+    assert.equal(today.sex.linkedRunId, 'II-7-Q2');
+  });
+
+  await test('treino pulado ocupa o dia e não puxa outro para hoje', () => {
+    const skipped = plan.map((r) =>
+      r.id === 'II-7-Q1' ? { ...r, status: 'PULADO', skippedDate: '2026-11-25' } : r
+    );
+    const w = byDay(planner.buildWeeklyPlan('SEG_QUA_SEX', skipped, [], templates, D('2026-11-25')));
+    assert.equal(w.qua.linkedRunId, 'II-7-Q1');
+    assert.equal(w.qua.runStatus, 'PULADO');
+    assert.equal(w.sex.linkedRunId, 'II-7-Q2');
+  });
+
+  await test('nunca há treino forte em menos de 48 horas do anterior', () => {
+    const runs = done(done(plan, 'II-7-Q1', '2026-11-23'), 'II-7-Q2', '2026-11-26');
+    const w = byDay(planner.buildWeeklyPlan('SEG_QUA_SEX', runs, [], templates, D('2026-11-27')));
+    assert.equal(w.sex.type, 'DESCANSO');
+  });
+
+  await test('pernas nunca caem na véspera de corrida forte', () => {
+    for (const split of ['SEG_QUA_SEX', 'TER_QUI_SAB', 'TER_QUI_DOM']) {
+      for (let week = 0; week < 18; week++) {
+        const ref = new Date(2026, 10, 23 + week * 7, 10);
+        const runs = plan.map((r, i) =>
+          i < week * 3 ? { ...r, status: 'FEITO', completedDate: '2026-01-01' } : r
+        );
+        const w = planner.buildWeeklyPlan(split, runs, [], templates, ref);
+        w.forEach((slot, i) => {
+          if (!['FORT_CORRIDA', 'ESPECIFICO_TAF'].includes(slot.type)) return;
+          const next = w[i + 1];
+          const run = next?.linkedRunId && runs.find((r) => r.id === next.linkedRunId);
+          assert.ok(!run || !jd.isHardRun(run.prescription), `${split} semana ${week}: ${slot.dayKey}`);
+        });
+        assert.ok(w.filter((s) => s.type === 'FORCA_BARRA').length >= 2, `${split} semana ${week}: barra`);
+      }
+    }
+  });
+
+  await test('ficha excluída não quebra a agenda', () => {
+    const only = templates.filter((t) => t.id === 'forca_barra_core');
+    const w = planner.buildWeeklyPlan('SEG_QUA_SEX', plan, [], only, D('2026-11-23'));
+    assert.equal(w.length, 7);
+    assert.ok(w.every((s) => typeof s.title === 'string'));
+  });
+
+  await test('prova marcada: plano encaixa e a última semana é a da prova', () => {
+    const p = planner.planForExam(plan, '2027-02-14', '2026-12-25');
+    assert.equal(p.weeksLeft, 8);
+    assert.equal(p.weeks.length, 8);
+    assert.equal(p.weeks[0], 7);
+    assert.equal(p.weeks.at(-1), 24);
+    assert.equal(p.dropped.length, 10);
+    assert.equal(planner.planForExam(plan, '2026-12-01', '2026-12-25'), null);
+    assert.equal(planner.planForExam(plan, '2027-12-01', '2026-12-25').dropped.length, 0);
+  });
+
+  await test('semana da prova: dia marcado, sem pernas e véspera livre', () => {
+    for (const exam of ['2027-02-09', '2027-02-12', '2027-02-13', '2027-02-14']) {
+      const w = planner.buildWeeklyPlan('SEG_QUA_SEX', plan, [], templates, D('2027-02-08'), exam);
+      const i = w.findIndex((s) => s.type === 'PROVA');
+      assert.ok(i >= 0, exam);
+      for (const before of w.slice(Math.max(0, i - 2), i)) assert.equal(before.type, 'DESCANSO', `${exam} ${before.dayKey}`);
+      assert.ok(!w.some((s) => ['FORT_CORRIDA', 'ESPECIFICO_TAF'].includes(s.type)), exam);
+    }
+  });
+
+  // --------------------------------------------------------------- Força
+  const ctx = (over = {}) => ({
+    genero: 'masculino', tafHistory: [], strengthHistory: [], readiness: 'NORMAL', date: D('2026-12-21'), ...over,
+  });
+  const cycleDate = (week) => {
+    for (let i = 0; i < 4; i++) {
+      const d = new Date(2026, 11, 21 + i * 7, 10);
+      if (coach.strengthCycleWeek(d) === week) return d;
+    }
+    throw new Error('ciclo');
+  };
+  const barA = templates.find((t) => t.id === 'forca_barra_core');
+
+  await test('todo exercício tem guia próprio', () => {
+    const known = new Set(guides.ExerciseGuides.all().map((g) => g.exerciseId));
+    const used = templates.flatMap((t) => t.exercises.map((e) => e.id));
+    for (const id of [...used, 'barra_negativa', 'barra_assistida', 'barra_isometria']) assert.ok(known.has(id), id);
+    assert.ok(used.includes('abdominal_prf') && !used.includes('abdominal_remador'));
+  });
+
+  await test('barra se adapta ao nível e ao sexo', () => {
+    const ids = (c) => coach.adaptTemplate(barA, c).exercises.map((e) => e.id);
+    assert.ok(ids(ctx({ tafHistory: [sim(1, '01/12/2026', { barra: 0 })] })).includes('barra_negativa'));
+    const target = coach.adaptTemplate(barA, ctx({ tafHistory: [sim(1, '01/12/2026', { barra: 10 })] })).exercises[0];
+    assert.equal(target.targetRepsOrTime, '7–8 reps');
+    assert.ok(ids(ctx({ genero: 'feminino' })).includes('barra_isometria'));
+    const custom = { ...barA, customized: true };
+    assert.deepEqual(ids(ctx({ tafHistory: [sim(1, '01/12/2026', { barra: 0 })] })).length > barA.exercises.length, true);
+    assert.deepEqual(coach.adaptTemplate(custom, ctx()).exercises, custom.exercises);
+  });
+
+  await test('semana leve e dia cansado reduzem séries', () => {
+    const total = (c) => coach.adaptTemplate(barA, c).exercises.reduce((a, e) => a + e.sets, 0);
+    const base = total(ctx({ date: cycleDate(0) }));
+    assert.ok(total(ctx({ date: cycleDate(3) })) < base);
+    assert.ok(total(ctx({ date: cycleDate(2) })) > base);
+    assert.ok(total(ctx({ date: cycleDate(0), readiness: 'CANSADO' })) < base);
+  });
+
+  await test('progressão de carga', () => {
+    const ex = { id: 'x', sets: 3, targetRepsOrTime: '8–10 reps', isTimed: false };
+    const log = (...sets) => ({ exerciseId: 'x', isTimed: false, sets: sets.map(([weightKg, repsOrSeconds], i) => ({ setNumber: i + 1, weightKg, repsOrSeconds })) });
+    assert.match(coach.strengthProgressionTip(ex, [log([40, 10], [40, 10], [40, 10])]), /41 kg × 8/);
+    assert.match(coach.strengthProgressionTip(ex, [log([20, 15], [40, 8], [40, 8])]), /40 kg × 9/);
+    assert.match(coach.strengthProgressionTip(ex, [log([40, 5]), log([40, 6])]), /baixe para 36 kg/);
+    assert.match(coach.strengthProgressionTip({ ...ex, id: 'arrancada_10m' }, [log([0, 2.1], [0, 1.95])]), /baixar de 1,95/);
+    assert.match(coach.strengthProgressionTip(ex, []), /base/);
+  });
+
+  await test('volume ignora exercícios por tempo', () => {
+    const ex = (isTimed) => ({ isTimed, sets: [{ weightKg: 10, repsOrSeconds: 30 }] });
+    assert.equal(coach.sessionVolumeKg([ex(true), ex(false)]), 300);
+  });
+
+  // --------------------------------------------------------- Cronômetros
+  const runOf = (...durations) =>
+    live.createGuidedRun(
+      { id: 'x', code: 'Q1', notes: '' },
+      durations.map((durationSeconds, index) => ({ index, title: `B${index}`, targetLabel: '', durationSeconds, type: 'WORK' })),
+      0
+    );
+
+  await test('guiado avisa troca de bloco, 10 segundos e fim', () => {
+    let s = runOf(30, 20);
+    const events = [];
+    for (let t = 0; t <= 52000; t += 250) {
+      const r = live.tickGuidedRun(s, t);
+      s = r.next;
+      events.push(...r.events.map((e) => e.type));
+    }
+    assert.deepEqual(events, ['TEN', 'STEP', 'DONE']);
+    assert.equal(s.finished, true);
+    assert.equal(s.totalElapsedSeconds, 50);
+    assert.deepEqual(s.completedSteps, [0, 1]);
+  });
+
+  await test('app congelado por minutos volta no bloco certo', () => {
+    const { next, events } = live.tickGuidedRun(runOf(60, 60, 60, 600), 200000);
+    assert.equal(next.currentStepIndex, 3);
+    assert.equal(next.stepRemainingSeconds, 580);
+    assert.equal(next.totalElapsedSeconds, 200);
+    assert.equal(events.length, 1);
+  });
+
+  await test('pausa não conta tempo e retomada continua do ponto', () => {
+    let s = live.tickGuidedRun(runOf(60, 60), 20000).next;
+    s = live.pauseGuidedRun(s, 20000);
+    s = live.resumeGuidedRun(s, 500000);
+    s = live.tickGuidedRun(s, 510000).next;
+    assert.equal(s.stepRemainingSeconds, 30);
+    assert.equal(s.totalElapsedSeconds, 30);
+  });
+
+  await test('pular blocos não conta como feito', () => {
+    let s = runOf(600, 600, 600);
+    s = live.moveGuidedStep(live.moveGuidedStep(s, 1, 1000), 1, 2000);
+    assert.deepEqual(s.completedSteps, []);
+    const saved = live.restoreGuidedRun(JSON.parse(JSON.stringify(s)));
+    assert.equal(saved.isRunning, false);
+    assert.equal(live.restoreGuidedRun({ steps: [] }), null);
+  });
+
+  // ------------------------------------------------ Dados e sincronização
+  const remoteOf = (state, over = {}) => ({
+    tafHistory: state.tafHistory,
+    tafTrainingStatus: state.tafTrainingStatus,
+    tafAppData: JSON.parse(JSON.stringify(model.toRemoteAppData(state, state.routineBlocks))),
+    updatedAt: null,
+    ...over,
+  });
+  const synced = (state) => ({
+    ...state,
+    lastSyncedAt: '2026-12-20T10:00:00Z',
+    pendingSync: false,
+    syncedSimIds: state.tafHistory.map((s) => s.id),
+    syncedDoneDate: state.tafTrainingStatus.lastDoneDate,
+  });
+  const base = model.defaultState();
+  const edit = (state, id, over) => ({ ...state, runWorkouts: state.runWorkouts.map((r) => (r.id === id ? { ...r, ...over } : r)) });
+
+  await test('estado estragado não derruba o app', () => {
+    for (const bad of [null, 3, 'x', [], {}, { runWorkouts: [null, 1, { id: 5 }], tafHistory: [{ id: 1 }, null], strengthTemplates: [{ id: 'a' }], strengthHistory: [{ id: 1 }], vdot: 'abc', routineBlocks: [{}] }]) {
+      const s = model.normalizeState(bad);
+      assert.equal(s.runWorkouts.length, 54);
+      assert.ok(s.strengthTemplates.length >= 5);
+      assert.ok(Number.isFinite(s.vdot));
+    }
+  });
+
+  await test('migração corrige datas trocadas e mantém o histórico', () => {
+    const v1 = {
+      vdot: 34,
+      runWorkouts: [
+        { id: 'II-7-Q1', phase: 'II', week: 7, code: 'Q1', prescription: 'texto antigo', status: 'FEITO', notes: '2026-12-10', completedDate: '2026-12-10', durationMin: 60, startMin: 390 },
+        { id: 'II-8-Q2', phase: 'II', week: 8, code: 'Q2', prescription: 'x', status: 'FEITO', notes: 'boa', completedDate: '2026-03-11', durationMin: 50, startMin: 390 },
+      ],
+    };
+    const s = model.normalizeState(v1);
+    const q1 = s.runWorkouts.find((r) => r.id === 'II-7-Q1');
+    assert.equal(q1.completedDate, '2026-10-12');
+    assert.equal(q1.notes, '');
+    assert.equal(q1.prescription, 'texto antigo');
+    const q2 = s.runWorkouts.find((r) => r.id === 'II-8-Q2');
+    assert.equal(q2.completedDate, '2026-11-03');
+    assert.equal(q2.notes, 'boa');
+    const reload = (x) => model.normalizeState(JSON.parse(JSON.stringify(x)));
+    const second = reload(s);
+    assert.equal(second.runWorkouts.find((r) => r.id === 'II-7-Q1').completedDate, '2026-10-12');
+    assert.equal(JSON.stringify(reload(second)) === JSON.stringify(second), true, 'migrar duas vezes não muda nada');
+  });
+
+  await test('desfazer um treino aqui não é revertido pela nuvem', () => {
+    const cloud = edit(base, 'II-7-Q1', { status: 'FEITO', completedDate: '2026-12-20', updatedAt: 100 });
+    const local = edit(synced(cloud), 'II-7-Q1', { status: 'PENDENTE', completedDate: null, updatedAt: 200 });
+    const m = model.mergeRemoteAndLocal(local, remoteOf(cloud));
+    assert.equal(m.runWorkouts.find((r) => r.id === 'II-7-Q1').status, 'PENDENTE');
+  });
+
+  await test('treino feito em outro aparelho não é apagado por aparelho desatualizado', () => {
+    const cloud = edit(base, 'II-7-Q1', { status: 'FEITO', completedDate: '2026-12-20', updatedAt: 100 });
+    const stale = model.applyComeback(
+      edit(synced(base), 'II-7-Q2', { status: 'FEITO', completedDate: '2026-11-01', updatedAt: 50 }), '2026-12-25'
+    );
+    const m = model.mergeRemoteAndLocal(stale, remoteOf(cloud));
+    assert.equal(m.runWorkouts.find((r) => r.id === 'II-7-Q1').status, 'FEITO');
+    assert.equal(m.runWorkouts.find((r) => r.id === 'II-7-Q2').status, 'FEITO');
+  });
+
+  await test('aparelho novo recebe tudo da nuvem', () => {
+    const cloud = {
+      ...base, vdot: 41, weeklySplitPreset: 'TER_QUI_DOM', preferredTrainingStartMin: 1080,
+      examDate: '2027-05-01', settingsAt: { vdot: 5, split: 5, startMin: 5, exam: 5 },
+      vdotHistory: [{ id: 1, dateStr: '01/12/2026', vdot: 41, source: 'teste' }],
+      strengthTemplates: [{ ...templates[0], title: 'Minha ficha', customized: true, updatedAt: 9 }, ...templates.slice(1)],
+    };
+    const m = model.mergeRemoteAndLocal(base, remoteOf(cloud));
+    assert.deepEqual([m.vdot, m.weeklySplitPreset, m.preferredTrainingStartMin, m.examDate], [41, 'TER_QUI_DOM', 1080, '2027-05-01']);
+    assert.equal(m.vdotHistory.length, 1);
+    assert.equal(m.strengthTemplates.find((t) => t.id === templates[0].id).title, 'Minha ficha');
+  });
+
+  await test('configuração mais nova vence, nos dois sentidos', () => {
+    const cloud = { ...base, vdot: 40, settingsAt: { vdot: 100 } };
+    const newer = { ...synced(base), vdot: 34, settingsAt: { vdot: 200 } };
+    assert.equal(model.mergeRemoteAndLocal(newer, remoteOf(cloud)).vdot, 34);
+    const older = { ...synced(base), vdot: 34, settingsAt: { vdot: 50 } };
+    assert.equal(model.mergeRemoteAndLocal(older, remoteOf(cloud)).vdot, 40);
+    const cleared = { ...base, examDate: null, settingsAt: { exam: 300 } };
+    assert.equal(model.mergeRemoteAndLocal({ ...synced(base), examDate: '2027-01-01', settingsAt: { exam: 200 } }, remoteOf(cleared)).examDate, null);
+  });
+
+  await test('simulado: edição e exclusão no site são respeitadas', () => {
+    const local = synced({ ...base, tafHistory: [sim(1, '01/11/2026'), sim(2, '01/12/2026')] });
+    const edited = remoteOf(local, { tafHistory: [sim(1, '01/11/2026', { barra: 5 }), sim(2, '01/12/2026')] });
+    assert.equal(model.mergeRemoteAndLocal(local, edited).tafHistory[0].barra, 5);
+    const removed = remoteOf(local, { tafHistory: [sim(2, '01/12/2026')] });
+    const m = model.mergeRemoteAndLocal(local, removed);
+    assert.deepEqual(m.tafHistory.map((s) => s.id), [2]);
+    assert.ok(m.deletedTafIds.includes(1));
+  });
+
+  await test('simulado criado aqui sem internet sobe na próxima sincronização', () => {
+    const before = synced({ ...base, tafHistory: [sim(1, '01/11/2026')] });
+    const local = { ...before, tafHistory: [...before.tafHistory, { ...sim(2, '01/12/2026'), updatedAt: 5 }] };
+    assert.deepEqual(model.mergeRemoteAndLocal(local, remoteOf(before)).tafHistory.map((s) => s.id), [1, 2]);
+  });
+
+  await test('nuvem vazia não apaga os dados do aparelho', () => {
+    const local = synced({ ...base, tafHistory: [sim(1, '01/11/2026')], strengthHistory: [{ id: 1, exercises: [], title: 't' }] });
+    const m = model.mergeRemoteAndLocal(local, { tafHistory: [], tafTrainingStatus: {}, tafAppData: {}, updatedAt: null });
+    assert.equal(m.tafHistory.length, 1);
+    assert.equal(m.strengthHistory.length, 1);
+  });
+
+  await test('campos extras do site no simulado sobrevivem', () => {
+    const local = synced({ ...base, tafHistory: [sim(1, '01/11/2026', { extra: { xpAwarded: 50 } })] });
+    assert.equal(model.mergeRemoteAndLocal(local, remoteOf(local)).tafHistory[0].xpAwarded, 50);
+  });
+
+  await test('dia concluído: desfazer no site ou no app vale', () => {
+    const local = synced({ ...base, tafTrainingStatus: { lastDoneDate: '2026-12-25' } });
+    const undone = remoteOf(local, { tafTrainingStatus: { lastDoneDate: null } });
+    assert.equal(model.mergeRemoteAndLocal(local, undone).tafTrainingStatus.lastDoneDate, null);
+    const here = { ...local, tafTrainingStatus: { lastDoneDate: '2026-12-20' } };
+    assert.equal(model.mergeRemoteAndLocal(here, remoteOf(local)).tafTrainingStatus.lastDoneDate, '2026-12-20');
+  });
+
+  await test('ficha e sessão excluídas não voltam', () => {
+    const s = synced({ ...base, strengthHistory: [{ id: 7, title: 't', exercises: [] }] });
+    const local = { ...s, strengthTemplates: s.strengthTemplates.slice(1), deletedTemplateIds: [s.strengthTemplates[0].id], strengthHistory: [], deletedStrengthIds: [7] };
+    const m = model.mergeRemoteAndLocal(local, remoteOf(s));
+    assert.ok(!m.strengthTemplates.some((t) => t.id === s.strengthTemplates[0].id));
+    assert.equal(m.strengthHistory.length, 0);
+    const other = model.mergeRemoteAndLocal(s, remoteOf(m));
+    assert.ok(!other.strengthTemplates.some((t) => t.id === s.strengthTemplates[0].id));
+    assert.equal(other.strengthHistory.length, 0);
+  });
+
+  await test('mesclar o próprio envio não muda nada', () => {
+    const s = synced(model.normalizeState({ ...base, tafHistory: [sim(1, '01/11/2026')] }));
+    const m = model.mergeRemoteAndLocal(s, remoteOf(s));
+    assert.deepEqual(JSON.parse(JSON.stringify(m)), JSON.parse(JSON.stringify(s)));
+  });
+
+  await test('parada longa vira corrida leve e pode ser cancelada', () => {
+    const s = edit(base, 'II-7-Q1', { status: 'FEITO', completedDate: '2026-11-20' });
+    const back = model.applyComeback(s, '2026-12-25');
+    const easy = back.runWorkouts.filter((r) => r.adaptation === 'RETORNO');
+    assert.equal(easy.length, 6);
+    assert.ok(easy.every((r) => !jd.isHardRun(r.prescription)));
+    assert.equal(model.applyComeback(back, '2026-12-26'), back);
+    const cancelled = model.cancelComeback(back, 1);
+    assert.ok(cancelled.runWorkouts.every((r) => !r.adaptation));
+    assert.equal(model.applyComeback(cancelled, '2026-12-26'), cancelled);
+    assert.equal(model.applyComeback(base, '2026-12-25'), base);
+  });
+
+  await test('backup: arquivo ruim é recusado e seção ausente é mantida', () => {
+    const cur = { ...base, tafHistory: [sim(1, '01/11/2026')], vdot: 40 };
+    for (const bad of ['', '{', '[]', '{}', '{"runWorkouts":[]}', '{"tafHistory":[{"x":1}]}']) {
+      assert.equal(model.readBackup(bad, cur, 5).ok, false, bad);
+    }
+    const r = model.readBackup(JSON.stringify({ runWorkouts: base.runWorkouts }), cur, 5);
+    assert.equal(r.ok, true);
+    assert.equal(r.next.tafHistory.length, 1);
+    assert.equal(r.next.vdot, 40);
+    assert.ok(r.next.runWorkouts.every((x) => x.updatedAt === 5));
+  });
+
+  await test('backup restaurado prevalece sobre a nuvem', () => {
+    const cloud = edit(base, 'II-7-Q1', { status: 'PULADO', updatedAt: 100 });
+    const backup = JSON.stringify({ state: edit(base, 'II-7-Q1', { status: 'FEITO', completedDate: '2026-12-01' }) });
+    const { next } = model.readBackup(backup, synced(cloud), 500);
+    assert.equal(model.mergeRemoteAndLocal(next, remoteOf(cloud)).runWorkouts.find((r) => r.id === 'II-7-Q1').status, 'FEITO');
+  });
+
+  await test('SQL de sincronização: só usuário autenticado', () => {
+    const sql = readFileSync('supabase/taf_sync_rpc.sql', 'utf8');
+    assert.ok(sql.includes('sync_taf_payload') && /from public, anon/.test(sql));
+  });
+
+  console.log(`${passed} testes passaram, ${failures.length} falharam.`);
+  if (failures.length) process.exitCode = 1;
 } finally {
   rmSync(tmpDir, { recursive: true, force: true });
 }

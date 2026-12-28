@@ -10,11 +10,15 @@ import {
   Share,
   Smartphone,
   WifiOff,
-  X,
 } from 'lucide-react';
+import { isNative, saveTextFile } from '../data/native';
+import type { BackupPreview } from '../data/stateModel';
 import { useOnlineStatus, usePWAInstall } from '../data/usePWAInstall';
+import { sortSimulados } from '../domain/prfTafScoring';
 import type { TafAppState } from '../domain/types';
-import { ActionButton, MetadataLine } from './UiKit';
+import { askConfirm, showToast } from './Dialogs';
+import { Sheet } from './Sheet';
+import { ActionButton } from './UiKit';
 
 function formatTimeFromMin(min: number): string {
   const h = Math.floor(min / 60);
@@ -22,83 +26,41 @@ function formatTimeFromMin(min: number): string {
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
 }
 
-function downloadBlob(filename: string, content: string, mime: string) {
-  const blob = new Blob([content], { type: mime });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  URL.revokeObjectURL(url);
+/** Separador ";" e vírgula decimal: abre certo no Excel em português. */
+function csvCell(value: string | number | null | undefined): string {
+  if (value === null || value === undefined) return '';
+  if (typeof value === 'number') return String(value).replace('.', ',');
+  // Texto que começa com esses sinais seria executado como fórmula pela planilha.
+  const safe = /^[=+\-@]/.test(value) ? `'${value}` : value;
+  return `"${safe.replace(/"/g, '""')}"`;
 }
 
 function buildCsvReport(state: TafAppState): string {
-  const lines: string[] = [];
-  lines.push('=== SIMULADOS TAF PRF ===');
-  lines.push(
-    'Data,Genero,Barra,Pts Barra,Abdominal,Pts Abdom,Impulsao (m),Pts Impulsao,Corrida 12m (m),Pts Corrida,Shuttle (s),Pts Shuttle,Total (25)'
+  const row = (...cells: (string | number | null | undefined)[]) => cells.map(csvCell).join(';');
+  return (
+    '\uFEFF' +
+    [
+      row('SIMULADOS DO TAF'),
+      row('Data', 'Sexo', 'Barra', 'Pts barra', 'Abdominal', 'Pts abdominal', 'Impulsão (m)', 'Pts impulsão', 'Corrida 12 min (m)', 'Pts corrida', 'Shuttle (s)', 'Pts shuttle', 'Total (25)'),
+      ...sortSimulados(state.tafHistory).map((s) =>
+        row(s.data, s.genero, s.barra, s.ptsBarra, s.abdominal, s.ptsAbdominal, s.impulsao, s.ptsImpulsao, s.corrida, s.ptsCorrida, s.shuttle, s.ptsShuttle, s.totalPts)
+      ),
+      '',
+      row('CORRIDAS'),
+      row('Semana', 'Treino', 'Situação', 'Data', 'Duração (min)', 'Prescrição', 'Observações'),
+      ...state.runWorkouts
+        .filter((r) => r.status !== 'PENDENTE')
+        .map((r) => row(r.week, r.code, r.status, r.completedDate ?? r.skippedDate, r.durationMin, r.prescription, r.notes)),
+      '',
+      row('FORÇA'),
+      row('Data', 'Ficha', 'Exercício', 'Série', 'Carga (kg)', 'Reps ou segundos'),
+      ...state.strengthHistory.flatMap((s) =>
+        s.exercises.flatMap((e) =>
+          e.sets.map((set) => row(s.dateStr, s.title, e.exerciseName, set.setNumber, set.weightKg, set.repsOrSeconds))
+        )
+      ),
+    ].join('\r\n')
   );
-  state.tafHistory.forEach((s) => {
-    lines.push(
-      [
-        s.data,
-        s.genero,
-        s.barra,
-        s.ptsBarra.toFixed(1),
-        s.abdominal,
-        s.ptsAbdominal.toFixed(1),
-        s.impulsao.toFixed(2),
-        s.ptsImpulsao.toFixed(1),
-        s.corrida,
-        s.ptsCorrida.toFixed(1),
-        s.shuttle.toFixed(2),
-        s.ptsShuttle.toFixed(1),
-        s.totalPts.toFixed(1),
-      ].join(',')
-    );
-  });
-
-  lines.push('');
-  lines.push('=== TREINOS DE CORRIDA (JACK DANIELS) ===');
-  lines.push('ID,Fase,Semana,Codigo,Status,Data Conclusao,Duracao (min),Prescricao');
-  state.runWorkouts
-    .filter((r) => r.status !== 'PENDENTE')
-    .forEach((r) => {
-      const safePresc = `"${r.prescription.replace(/"/g, '""')}"`;
-      lines.push(
-        [
-          r.id,
-          r.phase,
-          r.week,
-          r.code,
-          r.status,
-          r.completedDate ?? '',
-          r.durationMin ?? '',
-          safePresc,
-        ].join(',')
-      );
-    });
-
-  lines.push('');
-  lines.push('=== SESSOES DE FORCA ===');
-  lines.push('Data,Rotina,Categoria,Duracao (min),Volume Total (kg),Exercicios');
-  state.strengthHistory.forEach((s) => {
-    const safeTitle = `"${s.title.replace(/"/g, '""')}"`;
-    lines.push(
-      [
-        s.dateStr,
-        safeTitle,
-        s.category,
-        Math.max(1, Math.round(s.durationSeconds / 60)),
-        Math.round(s.totalVolumeKg),
-        s.exercises.length,
-      ].join(',')
-    );
-  });
-
-  return '\uFEFF' + lines.join('\n');
 }
 
 export function PWAInstallButton({ compact = false }: { compact?: boolean }) {
@@ -116,7 +78,7 @@ export function PWAInstallButton({ compact = false }: { compact?: boolean }) {
         title="Instalar aplicativo offline"
         className={
           compact
-            ? 'min-w-[40px] min-h-[40px] rounded-[4px] border border-[#CA8A04]/50 dark:border-[#EAB308]/50 bg-[#EAB308]/15 text-[#CA8A04] dark:text-[#EAB308] flex items-center justify-center cursor-pointer transition-colors hover:bg-[#EAB308]/25'
+            ? 'min-w-[40px] min-h-[40px] rounded-[4px] border border-[#CA8A04]/50 dark:border-[#EAB308]/50 bg-[#EAB308]/15 text-[#8F6204] dark:text-[#EAB308] flex items-center justify-center cursor-pointer transition-colors hover:bg-[#EAB308]/25'
             : 'w-full min-h-[40px] px-3 rounded-[4px] bg-[#EAB308]/15 hover:bg-[#EAB308]/25 border border-[#EAB308]/40 flex items-center justify-between text-xs font-semibold text-[#111114] dark:text-[#F5F4EF] transition-colors cursor-pointer'
         }
       >
@@ -125,10 +87,10 @@ export function PWAInstallButton({ compact = false }: { compact?: boolean }) {
         ) : (
           <>
             <span className="inline-flex items-center gap-2.5">
-              <Download className="w-4 h-4 text-[#CA8A04] dark:text-[#EAB308]" />
+              <Download className="w-4 h-4 text-[#8F6204] dark:text-[#EAB308]" />
               <span>Instalar App</span>
             </span>
-            <span className="font-mono text-[10px] text-[#CA8A04] dark:text-[#EAB308]">PWA</span>
+            <span className="font-mono text-[10px] text-[#8F6204] dark:text-[#EAB308]">PWA</span>
           </>
         )}
       </button>
@@ -150,11 +112,11 @@ export function PWAInstallButton({ compact = false }: { compact?: boolean }) {
           }
         >
           {compact ? (
-            <Smartphone className="w-4 h-4 text-[#CA8A04] dark:text-[#EAB308]" />
+            <Smartphone className="w-4 h-4 text-[#8F6204] dark:text-[#EAB308]" />
           ) : (
             <>
               <span className="inline-flex items-center gap-2.5">
-                <Smartphone className="w-4 h-4 text-[#CA8A04] dark:text-[#EAB308]" />
+                <Smartphone className="w-4 h-4 text-[#8F6204] dark:text-[#EAB308]" />
                 <span>Instalar no iOS</span>
               </span>
               <span className="font-mono text-[10px] text-[#6B6B76] dark:text-[#8A8A96]">Safari</span>
@@ -163,34 +125,20 @@ export function PWAInstallButton({ compact = false }: { compact?: boolean }) {
         </button>
 
         {showIOSGuide && (
-          <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
-            <div className="w-full max-w-sm bg-white dark:bg-[#121216] border border-[#D6D2C7] dark:border-[#26262E] rounded-t-[6px] sm:rounded-[6px] p-5 sm:p-6 space-y-4 safe-bottom shadow-2xl">
-              <div className="flex items-start justify-between gap-3">
-                <h3 className="font-display text-2xl font-extrabold uppercase text-[#111114] dark:text-[#F5F4EF]">
-                  Instalar no iPhone / iPad
-                </h3>
-                <button
-                  type="button"
-                  onClick={() => setShowIOSGuide(false)}
-                  aria-label="Fechar"
-                  className="min-w-[40px] min-h-[40px] rounded-[4px] border border-[#D6D2C7] dark:border-[#26262E] bg-[#F3F1EC] dark:bg-[#1A1A20] flex items-center justify-center text-[#6B6B76] dark:text-[#8A8A96] cursor-pointer"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
+          <Sheet title="Instalar no iPhone ou iPad" onClose={() => setShowIOSGuide(false)}>
               <ol className="space-y-2.5 text-sm text-[#47474F] dark:text-[#C4C4CC]">
                 <li className="flex items-start gap-2.5">
-                  <span className="font-mono text-xs font-bold text-[#CA8A04] dark:text-[#EAB308] mt-0.5">
+                  <span className="font-mono text-xs font-bold text-[#8F6204] dark:text-[#EAB308] mt-0.5">
                     01.
                   </span>
                   <span>
                     Toque no botão <strong>Compartilhar</strong>{' '}
-                    <Share className="w-3.5 h-3.5 inline text-[#CA8A04] dark:text-[#EAB308]" /> na
+                    <Share className="w-3.5 h-3.5 inline text-[#8F6204] dark:text-[#EAB308]" /> na
                     barra do Safari.
                   </span>
                 </li>
                 <li className="flex items-start gap-2.5">
-                  <span className="font-mono text-xs font-bold text-[#CA8A04] dark:text-[#EAB308] mt-0.5">
+                  <span className="font-mono text-xs font-bold text-[#8F6204] dark:text-[#EAB308] mt-0.5">
                     02.
                   </span>
                   <span>
@@ -198,7 +146,7 @@ export function PWAInstallButton({ compact = false }: { compact?: boolean }) {
                   </span>
                 </li>
                 <li className="flex items-start gap-2.5">
-                  <span className="font-mono text-xs font-bold text-[#CA8A04] dark:text-[#EAB308] mt-0.5">
+                  <span className="font-mono text-xs font-bold text-[#8F6204] dark:text-[#EAB308] mt-0.5">
                     03.
                   </span>
                   <span>
@@ -212,8 +160,7 @@ export function PWAInstallButton({ compact = false }: { compact?: boolean }) {
                 onClick={() => setShowIOSGuide(false)}
                 className="w-full"
               />
-            </div>
-          </div>
+          </Sheet>
         )}
       </>
     );
@@ -232,7 +179,7 @@ export function OfflineIndicator() {
       className="no-print fixed bottom-20 left-1/2 -translate-x-1/2 z-50 flex items-center gap-2 rounded-[4px] bg-[#111114] border border-[#EAB308]/60 px-3.5 py-2 text-[11px] font-mono font-semibold text-[#F5F4EF] shadow-lg whitespace-nowrap"
     >
       <WifiOff className="w-3.5 h-3.5 text-[#EAB308] shrink-0" />
-      <span>MODO OFFLINE — DADOS LOCAIS PROTEGIDOS</span>
+      <span>SEM INTERNET · SALVANDO NO APARELHO</span>
     </div>
   );
 }
@@ -244,43 +191,59 @@ export function AppToolsModal({
   reminderPermission,
   onToggleReminder,
   onSendTestReminder,
-  onImportBackup,
+  onPreviewBackup,
+  onApplyBackup,
   onClose,
 }: {
   state: TafAppState;
   reminderEnabled: boolean;
   reminderSupported: boolean;
-  reminderPermission: NotificationPermission;
+  reminderPermission: string;
   onToggleReminder: () => Promise<{ ok: boolean; message: string }>;
-  onSendTestReminder: () => { ok: boolean; message: string };
-  onImportBackup: (rawJson: string) => { ok: boolean; message: string };
+  onSendTestReminder: () => Promise<{ ok: boolean; message: string }>;
+  onPreviewBackup: (rawJson: string) => BackupPreview;
+  onApplyBackup: (preview: BackupPreview) => void;
   onClose: () => void;
 }) {
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [feedback, setFeedback] = useState<{ ok: boolean; message: string } | null>(null);
 
-  const handleExportJson = () => {
+  const exportFile = async (kind: 'backup' | 'csv') => {
     const stamp = new Date().toISOString().slice(0, 10);
-    const payload = JSON.stringify(
-      {
-        exportedAt: new Date().toISOString(),
-        app: 'QG da PRF • TAF',
-        version: 1,
-        state,
-      },
-      null,
-      2
-    );
-    downloadBlob(`qg-prf-taf-backup-${stamp}.json`, payload, 'application/json;charset=utf-8');
-    setFeedback({ ok: true, message: 'Backup JSON baixado com sucesso.' });
+    try {
+      if (kind === 'backup') {
+        const { ownerEmail: _owner, ...data } = state;
+        await saveTextFile(
+          `qg-prf-taf-backup-${stamp}.json`,
+          JSON.stringify({ exportedAt: new Date().toISOString(), app: 'QG da PRF • TAF', version: 2, state: data }, null, 2),
+          'application/json;charset=utf-8'
+        );
+      } else {
+        await saveTextFile(`qg-prf-taf-relatorio-${stamp}.csv`, buildCsvReport(state), 'text/csv;charset=utf-8');
+      }
+      setFeedback({ ok: true, message: 'Arquivo pronto.' });
+    } catch {
+      setFeedback({ ok: false, message: 'O arquivo não foi salvo. Tente de novo.' });
+    }
   };
 
-  const handleExportCsv = () => {
-    const stamp = new Date().toISOString().slice(0, 10);
-    const csv = buildCsvReport(state);
-    downloadBlob(`qg-prf-taf-relatorio-${stamp}.csv`, csv, 'text/csv;charset=utf-8');
-    setFeedback({ ok: true, message: 'Planilha CSV de evolução exportada.' });
+  const restoreBackup = async (text: string) => {
+    const preview = onPreviewBackup(text);
+    if (!preview.ok) {
+      setFeedback({ ok: false, message: preview.message });
+      return;
+    }
+    const ok = await askConfirm({
+      title: 'Restaurar este backup?',
+      body: `Depois de restaurar você terá: ${preview.message}. Os dados atuais serão trocados, no app e na nuvem. Uma cópia deles fica guardada neste aparelho.`,
+      confirmLabel: 'Restaurar',
+      danger: true,
+    });
+    if (!ok) return;
+    onApplyBackup(preview);
+    showToast('Backup restaurado.');
+    onClose();
   };
 
   const handlePrintPdf = () => {
@@ -295,9 +258,7 @@ export function AppToolsModal({
     if (!file) return;
     const reader = new FileReader();
     reader.onload = () => {
-      const text = typeof reader.result === 'string' ? reader.result : '';
-      const res = onImportBackup(text);
-      setFeedback(res);
+      void restoreBackup(typeof reader.result === 'string' ? reader.result : '');
     };
     reader.onerror = () => {
       setFeedback({ ok: false, message: 'Erro ao ler o arquivo selecionado.' });
@@ -307,27 +268,7 @@ export function AppToolsModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
-      <div className="w-full max-w-lg bg-white dark:bg-[#121216] border border-[#D6D2C7] dark:border-[#26262E] rounded-t-[6px] sm:rounded-[6px] p-5 sm:p-6 space-y-5 safe-bottom max-h-[92dvh] overflow-y-auto shadow-2xl">
-        <div className="sm:hidden w-10 h-1 rounded-full bg-[#D6D2C7] dark:bg-[#2E2E38] mx-auto -mt-1 mb-1" />
-
-        <div className="flex items-start justify-between gap-3">
-          <div>
-            <MetadataLine items={['Ferramentas', 'Offline & Backup']} />
-            <h2 className="font-display text-3xl font-extrabold uppercase tracking-[0.02em] text-[#111114] dark:text-[#F5F4EF] mt-1">
-              App, Lembretes e Backup
-            </h2>
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Fechar"
-            className="min-w-[44px] min-h-[44px] rounded-[4px] border border-[#D6D2C7] dark:border-[#26262E] bg-[#F3F1EC] dark:bg-[#1A1A20] flex items-center justify-center text-[#6B6B76] dark:text-[#8A8A96] hover:text-[#111114] dark:hover:text-[#F5F4EF] cursor-pointer"
-          >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
-
+    <Sheet title="Lembrete, backup e app" onClose={onClose}>
         {feedback && (
           <div
             className={`rounded-[4px] px-4 py-3 text-xs font-medium border ${
@@ -340,12 +281,12 @@ export function AppToolsModal({
           </div>
         )}
 
-        {/* Section 1: PWA Install */}
+        {!isNative && (
         <section className="rounded-[4px] bg-[#F3F1EC] dark:bg-[#1A1A20] border border-[#D6D2C7] dark:border-[#26262E] p-4 space-y-3">
           <div className="flex items-center justify-between gap-3">
             <div>
               <h3 className="text-sm font-bold text-[#111114] dark:text-[#F5F4EF]">
-                Instalação Offline (PWA)
+                Instalar no aparelho
               </h3>
               <p className="text-xs text-[#6B6B76] dark:text-[#8A8A96] mt-0.5">
                 {isInstalled
@@ -363,7 +304,7 @@ export function AppToolsModal({
           </div>
           {!isInstalled && isInstallable && (
             <ActionButton
-              text="Instalar QG da PRF agora"
+              text="Instalar agora"
               icon={<Download className="w-4 h-4" />}
               onClick={async () => {
                 const accepted = await install();
@@ -375,24 +316,25 @@ export function AppToolsModal({
             />
           )}
         </section>
+        )}
 
         {/* Section 2: Training Reminders */}
         <section className="rounded-[4px] bg-[#F3F1EC] dark:bg-[#1A1A20] border border-[#D6D2C7] dark:border-[#26262E] p-4 space-y-3">
           <div className="flex items-start justify-between gap-3">
             <div>
               <h3 className="text-sm font-bold text-[#111114] dark:text-[#F5F4EF]">
-                Lembrete Diário de Treino
+                Lembrete de treino
               </h3>
               <p className="text-xs text-[#6B6B76] dark:text-[#8A8A96] mt-0.5">
                 Horário configurado:{' '}
                 <strong className="font-mono text-[#111114] dark:text-[#F5F4EF]">
                   {formatTimeFromMin(state.preferredTrainingStartMin)}
                 </strong>{' '}
-                (altere em Hoje → Dias de Corrida e Horário)
+                (altere em Hoje, no botão de dias e horário)
               </p>
               {reminderSupported && reminderPermission === 'denied' && (
                 <p className="text-[11px] text-[#DC2626] dark:text-[#EF4444] mt-1">
-                  Permissão bloqueada no navegador. Reative nas configurações do site.
+                  Notificações bloqueadas. Libere nas configurações do aparelho ou do navegador.
                 </p>
               )}
             </div>
@@ -415,8 +357,8 @@ export function AppToolsModal({
           {reminderEnabled && (
             <button
               type="button"
-              onClick={() => setFeedback(onSendTestReminder())}
-              className="text-xs font-mono font-semibold text-[#CA8A04] dark:text-[#EAB308] hover:underline cursor-pointer"
+              onClick={async () => setFeedback(await onSendTestReminder())}
+              className="text-xs font-mono font-semibold text-[#8F6204] dark:text-[#EAB308] hover:underline cursor-pointer"
             >
               Enviar notificação de teste agora
             </button>
@@ -427,10 +369,10 @@ export function AppToolsModal({
         <section className="space-y-3">
           <div>
             <h3 className="text-sm font-bold text-[#111114] dark:text-[#F5F4EF]">
-              Backup e Relatório de Evolução
+              Backup e relatório
             </h3>
             <p className="text-xs text-[#6B6B76] dark:text-[#8A8A96] mt-0.5">
-              Salve seus simulados, histórico de corrida, VDOT e fichas de força em arquivo local.
+              Guarde simulados, corridas, VDOT e fichas em um arquivo seu.
             </p>
           </div>
 
@@ -438,8 +380,8 @@ export function AppToolsModal({
             <ActionButton
               text="Exportar Backup (.json)"
               variant="secondary"
-              icon={<Download className="w-4 h-4 text-[#CA8A04] dark:text-[#EAB308]" />}
-              onClick={handleExportJson}
+              icon={<Download className="w-4 h-4 text-[#8F6204] dark:text-[#EAB308]" />}
+              onClick={() => void exportFile('backup')}
             />
             <ActionButton
               text="Restaurar Backup"
@@ -451,14 +393,16 @@ export function AppToolsModal({
               text="Exportar Planilha (.csv)"
               variant="secondary"
               icon={<FileSpreadsheet className="w-4 h-4 text-[#15803D] dark:text-[#22C55E]" />}
-              onClick={handleExportCsv}
+              onClick={() => void exportFile('csv')}
             />
-            <ActionButton
-              text="Imprimir / Salvar PDF"
-              variant="navy"
-              icon={<Printer className="w-4 h-4" />}
-              onClick={handlePrintPdf}
-            />
+            {!isNative && (
+              <ActionButton
+                text="Imprimir esta tela"
+                variant="navy"
+                icon={<Printer className="w-4 h-4" />}
+                onClick={handlePrintPdf}
+              />
+            )}
           </div>
 
           <input
@@ -469,7 +413,6 @@ export function AppToolsModal({
             className="hidden"
           />
         </section>
-      </div>
-    </div>
+    </Sheet>
   );
 }

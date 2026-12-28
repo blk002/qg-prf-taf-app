@@ -1,46 +1,91 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  defaultJackDanielsWorkouts,
+  detrainingFactor,
   estimateRunDurationMinutes,
+  isHardRun,
+  refreshPlan,
 } from '../domain/jackDanielsPlan';
-import { buildSimulado } from '../domain/prfTafScoring';
+import {
+  createGuidedRun,
+  moveGuidedStep,
+  pauseGuidedRun,
+  restoreGuidedRun,
+  resumeGuidedRun,
+  tickGuidedRun,
+  type GuidedRunState,
+} from '../domain/liveTimers';
+import { buildSimulado, parseDateToIso, sortSimulados } from '../domain/prfTafScoring';
 import { parseRunWorkoutSteps } from '../domain/runStepParser';
-import { defaultPrfTemplates } from '../domain/strengthModels';
-import { strengthProgressionTip } from '../domain/tafCoachEngine';
+import {
+  adaptTemplate,
+  exerciseLogs,
+  sessionTotalReps,
+  sessionVolumeKg,
+  strengthProgressionTip,
+  type StrengthContext,
+} from '../domain/strengthCoach';
+import { defaultPrfTemplates, isLowerBetter } from '../domain/strengthModels';
 import type {
   ExerciseLog,
+  Genero,
   ReadinessLevel,
-  RemoteTafAppData,
   RoutineTrainingBlock,
   RunStatus,
-  RunStep,
   RunWorkout,
   StrengthSession,
   SupabaseConfig,
   TafAppState,
-  TafSimulado,
   WeeklySplitPreset,
   WorkoutTemplate,
 } from '../domain/types';
-import { calculateVdot, pacesForVdot } from '../domain/vdotCalculator';
+import { calculateVdot, clampVdot, pacesForVdot } from '../domain/vdotCalculator';
 import {
   buildPlannedRoutineBlocks,
   buildWeeklyPlan,
+  daysBetween,
   formatLocalIsoDate,
+  planForExam,
 } from '../domain/weeklyPlannerEngine';
+import {
+  askNotificationPermission,
+  clearLiveAlerts,
+  scheduleLiveAlerts,
+  setKeepAwake,
+  type LiveAlert,
+} from './native';
+import {
+  applyComeback,
+  cancelComeback,
+  defaultState,
+  lastRunDate,
+  mergeRemoteAndLocal,
+  normalizeState,
+  readBackup,
+  toRemoteAppData,
+  weekdayKeyFromIso,
+  type BackupPreview,
+} from './stateModel';
 import {
   normalizeSupabaseUrl,
   pullTafPayload,
   pushTafPayload,
   refreshSupabaseSession,
   signInSupabase,
+  signOutSupabaseSession,
   SupabaseSyncError,
   type RemoteTafPayload,
 } from './supabaseSync';
-import { notifyStepAlert, speakPtBr, stopSpeaking } from './voiceCoach';
+import { notifyStepAlert, speakPtBr, stopSpeaking, unlockAudio } from './voiceCoach';
+
+export type { GuidedRunState } from '../domain/liveTimers';
 
 const STATE_STORAGE_KEY = 'qg_prf_taf_state_v1';
 const AUTH_STORAGE_KEY = 'qg_prf_taf_auth_v1';
+const LIVE_STORAGE_KEY = 'qg_prf_taf_ao_vivo_v1';
+/** Cópia do estado original antes da primeira migração. */
+const PRE_MIGRATION_KEY = 'qg_prf_taf_antes_da_atualizacao';
+/** Cópia feita antes de restaurar um backup. */
+export const PRE_IMPORT_KEY = 'qg_prf_taf_antes_do_backup';
 
 const ENV_SUPABASE_URL = String(import.meta.env.VITE_SUPABASE_URL || '').trim();
 const ENV_SUPABASE_ANON_KEY = String(import.meta.env.VITE_SUPABASE_ANON_KEY || '').trim();
@@ -63,6 +108,8 @@ export interface ActiveExerciseDraft {
   exerciseId: string;
   exerciseName: string;
   isTimed: boolean;
+  lowerIsBetter?: boolean;
+  target: string;
   restSeconds: number;
   cue: string;
   progressionTip: string;
@@ -71,107 +118,117 @@ export interface ActiveExerciseDraft {
 
 export interface ActiveWorkoutState {
   template: WorkoutTemplate;
+  startedAt: number;
   elapsedSeconds: number;
   exercises: ActiveExerciseDraft[];
+  restEndsAt: number | null;
   restRemainingSeconds: number;
   restTotalSeconds: number;
   isRestRunning: boolean;
 }
 
-export interface GuidedRunState {
-  workout: RunWorkout;
-  steps: RunStep[];
-  currentStepIndex: number;
-  stepRemainingSeconds: number;
-  totalElapsedSeconds: number;
-  isRunning: boolean;
-  voiceEnabled: boolean;
-  completedStepCount: number;
-}
-
-function defaultState(): TafAppState {
-  return {
-    vdot: 34,
-    vdotHistory: [],
-    runWorkouts: defaultJackDanielsWorkouts(),
-    strengthTemplates: defaultPrfTemplates(),
-    strengthHistory: [],
-    tafHistory: [],
-    tafTrainingStatus: { lastDoneDate: null },
-    routineBlocks: [],
-    weeklySplitPreset: 'SEG_QUA_SEX',
-    preferredTrainingStartMin: 390,
-    todayReadiness: 'NORMAL',
-    todayReadinessDate: null,
-    deletedTafIds: [],
-    lastSyncedAt: null,
-  };
-}
-
-function loadSavedState(): TafAppState {
+function readKey(key: string): string | null {
   try {
-    const raw = localStorage.getItem(STATE_STORAGE_KEY);
-    if (!raw) return defaultState();
-    const parsed = JSON.parse(raw) as Partial<TafAppState>;
-    const base = defaultState();
-    return {
-      ...base,
-      ...parsed,
-      runWorkouts:
-        Array.isArray(parsed.runWorkouts) && parsed.runWorkouts.length > 0
-          ? parsed.runWorkouts
-          : base.runWorkouts,
-      strengthTemplates:
-        Array.isArray(parsed.strengthTemplates) && parsed.strengthTemplates.length > 0
-          ? parsed.strengthTemplates
-          : base.strengthTemplates,
-      strengthHistory: Array.isArray(parsed.strengthHistory) ? parsed.strengthHistory : [],
-      tafHistory: Array.isArray(parsed.tafHistory) ? parsed.tafHistory : [],
-      vdotHistory: Array.isArray(parsed.vdotHistory) ? parsed.vdotHistory : [],
-      routineBlocks: Array.isArray(parsed.routineBlocks) ? parsed.routineBlocks : [],
-      deletedTafIds: Array.isArray(parsed.deletedTafIds) ? parsed.deletedTafIds : [],
-    };
+    return localStorage.getItem(key);
   } catch {
-    return defaultState();
+    return null;
+  }
+}
+
+function writeKey(key: string, value: string | null): boolean {
+  try {
+    if (value === null) localStorage.removeItem(key);
+    else localStorage.setItem(key, value);
+    return true;
+  } catch {
+    return false;
   }
 }
 
 function loadSavedAuth(): SupabaseConfig {
+  let parsed: Partial<SupabaseConfig> = {};
   try {
-    const raw = localStorage.getItem(AUTH_STORAGE_KEY);
-    const parsed = raw ? (JSON.parse(raw) as Partial<SupabaseConfig>) : {};
-    return {
-      supabaseUrl: ENV_SUPABASE_URL || parsed.supabaseUrl || '',
-      supabaseAnonKey: ENV_SUPABASE_ANON_KEY || parsed.supabaseAnonKey || '',
-      userEmail: parsed.userEmail || '',
-      accessToken: parsed.accessToken || '',
-      refreshToken: parsed.refreshToken || '',
-    };
+    parsed = JSON.parse(readKey(AUTH_STORAGE_KEY) ?? '{}') as Partial<SupabaseConfig>;
   } catch {
-    return {
-      supabaseUrl: ENV_SUPABASE_URL,
-      supabaseAnonKey: ENV_SUPABASE_ANON_KEY,
-      userEmail: '',
-      accessToken: '',
-      refreshToken: '',
-    };
+    // Login salvo ilegível: basta entrar de novo.
+  }
+  return {
+    supabaseUrl: ENV_SUPABASE_URL || parsed?.supabaseUrl || '',
+    supabaseAnonKey: ENV_SUPABASE_ANON_KEY || parsed?.supabaseAnonKey || '',
+    userEmail: parsed?.userEmail || '',
+    accessToken: parsed?.accessToken || '',
+    refreshToken: parsed?.refreshToken || '',
+  };
+}
+
+function parseSavedState(raw: string): TafAppState {
+  try {
+    const parsed = JSON.parse(raw) as { schemaVersion?: number };
+    if (!parsed?.schemaVersion && !readKey(PRE_MIGRATION_KEY)) writeKey(PRE_MIGRATION_KEY, raw);
+    return normalizeState(parsed);
+  } catch {
+    // Nunca jogar fora o que não deu para ler: guarda a cópia para recuperar depois.
+    writeKey(`qg_prf_taf_ilegivel_${Date.now()}`, raw);
+    return defaultState();
   }
 }
 
-function weekdayKey(d: Date): string {
-  const keys = ['dom', 'seg', 'ter', 'qua', 'qui', 'sex', 'sab'];
-  return keys[d.getDay()] ?? 'seg';
+function loadSavedState(): TafAppState {
+  const raw = readKey(STATE_STORAGE_KEY);
+  const state = raw ? parseSavedState(raw) : defaultState();
+  const auth = loadSavedAuth();
+  // Dados da versão antiga pertencem à conta que estava conectada.
+  return !state.ownerEmail && state.lastSyncedAt && auth.userEmail
+    ? { ...state, ownerEmail: auth.userEmail.toLowerCase() }
+    : state;
 }
 
+const accountKey = (email: string) => `${STATE_STORAGE_KEY}:${email.toLowerCase()}`;
+
+function loadLive(): { workout: ActiveWorkoutState | null; guided: GuidedRunState | null } {
+  try {
+    const parsed = JSON.parse(readKey(LIVE_STORAGE_KEY) ?? '{}') as {
+      workout?: ActiveWorkoutState;
+      guided?: unknown;
+    };
+    const w = parsed.workout;
+    const workout =
+      w && w.template?.id && Array.isArray(w.exercises)
+        ? {
+            ...w,
+            // O tempo com o app fechado não conta como treino.
+            startedAt: Date.now() - (w.elapsedSeconds || 0) * 1000,
+            restEndsAt: null,
+            restRemainingSeconds: 0,
+            isRestRunning: false,
+          }
+        : null;
+    return { workout, guided: restoreGuidedRun(parsed.guided) };
+  } catch {
+    return { workout: null, guided: null };
+  }
+}
+
+const weekdayKey = (d: Date): string => ['dom', 'seg', 'ter', 'qua', 'qui', 'sex', 'sab'][d.getDay()];
+
 function formatBrDate(d: Date): string {
-  const dd = String(d.getDate()).padStart(2, '0');
-  const mm = String(d.getMonth() + 1).padStart(2, '0');
-  const yyyy = d.getFullYear();
-  return `${dd}/${mm}/${yyyy}`;
+  return `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}/${d.getFullYear()}`;
 }
 
 function formatWeight(kg: number): string {
-  return kg % 1 === 0 ? String(Math.round(kg)) : String(kg);
+  return String(Math.round(kg * 100) / 100).replace('.', ',');
+}
+
+const parseNumber = (value: string): number => {
+  const n = Number(value.trim().replace(',', '.'));
+  return Number.isFinite(n) && n > 0 ? n : 0;
+};
+
+export function formatSyncTime(value: string | null): string {
+  if (!value) return 'nunca';
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime()) || !/^\d{4}-/.test(value)) return value;
+  return `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')} às ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 }
 
 function effectiveRoutineBlocksForSync(st: TafAppState): RoutineTrainingBlock[] {
@@ -182,162 +239,179 @@ function effectiveRoutineBlocksForSync(st: TafAppState): RoutineTrainingBlock[] 
     st.tafHistory,
     st.strengthTemplates,
     st.preferredTrainingStartMin,
-    completed
+    completed,
+    new Date(),
+    st.examDate
   );
   return [...completed, ...planned].slice(0, 60);
 }
 
-function mergeRemoteAndLocal(
-  local: TafAppState,
-  remote: RemoteTafPayload,
-  preferLocal = false
-): TafAppState {
-  const deletedSet = new Set([
-    ...local.deletedTafIds,
-    ...(remote.tafAppData.deletedTafIds ?? []),
-  ]);
-
-  const simMap = new Map<number, TafSimulado>();
-  remote.tafHistory.filter((s) => !deletedSet.has(s.id)).forEach((s) => simMap.set(s.id, s));
-  local.tafHistory.filter((s) => !deletedSet.has(s.id)).forEach((s) => simMap.set(s.id, s));
-  const mergedTafHistory = Array.from(simMap.values()).sort((a, b) => a.id - b.id);
-
-  const localDone = local.tafTrainingStatus.lastDoneDate;
-  const remoteDone = remote.tafTrainingStatus.lastDoneDate;
-  const mergedLastDone = preferLocal
-    ? localDone
-    : [localDone, remoteDone].filter((d): d is string => Boolean(d)).sort().pop() ?? null;
-
-  const baseRuns = local.runWorkouts.length > 0 ? local.runWorkouts : defaultJackDanielsWorkouts();
-  const remoteRunsById = new Map((remote.tafAppData.runWorkouts ?? []).map((r) => [r.id, r]));
-  const mergedRuns = preferLocal
-    ? baseRuns
-    : baseRuns.map((localRun) => {
-        const remoteRun = remoteRunsById.get(localRun.id);
-        if (!remoteRun) return localRun;
-        if (localRun.status === 'PENDENTE' && remoteRun.status !== 'PENDENTE') return remoteRun;
-        if (!localRun.notes.trim() && remoteRun.notes.trim())
-          return { ...localRun, notes: remoteRun.notes };
-        return localRun;
-      });
-
-  const strengthMap = new Map<number, StrengthSession>();
-  (remote.tafAppData.strengthHistory ?? []).forEach((s) => strengthMap.set(s.id, s));
-  local.strengthHistory.forEach((s) => strengthMap.set(s.id, s));
-  const mergedStrength = Array.from(strengthMap.values()).sort((a, b) => b.id - a.id);
-
-  const mergedVdot =
-    local.vdot === 34 && (remote.tafAppData.vdot ?? 34) !== 34
-      ? (remote.tafAppData.vdot ?? 34)
-      : local.vdot;
-
-  const mergedTemplates =
-    local.strengthTemplates.length > 0
-      ? local.strengthTemplates
-      : remote.tafAppData.strengthTemplates && remote.tafAppData.strengthTemplates.length > 0
-        ? remote.tafAppData.strengthTemplates
-        : defaultPrfTemplates();
-
-  const mergedSplit =
-    local.lastSyncedAt === null &&
-    local.weeklySplitPreset === 'SEG_QUA_SEX' &&
-    remote.tafAppData.weeklySplitPreset
-      ? remote.tafAppData.weeklySplitPreset
-      : local.weeklySplitPreset;
-
-  const mergedStartMin =
-    local.lastSyncedAt === null &&
-    local.preferredTrainingStartMin === 390 &&
-    remote.tafAppData.preferredTrainingStartMin != null
-      ? remote.tafAppData.preferredTrainingStartMin
-      : local.preferredTrainingStartMin;
-
-  const completedRunIds = new Set(
-    mergedRuns
-      .filter((r) => r.status === 'FEITO' || r.status === 'PARCIAL')
-      .map((r) => `taf_run_${r.id}`)
+/** Último dia com treino registrado (corrida ou força). */
+function latestRecordedDate(runs: RunWorkout[], sessions: StrengthSession[], today: string): string | null {
+  return (
+    [lastRunDate(runs), ...sessions.map((s) => s.dateIso ?? null)]
+      .filter((d): d is string => Boolean(d) && (d as string) <= today)
+      .sort()
+      .pop() ?? null
   );
+}
 
-  const isValidCompletedBlock = (b: RoutineTrainingBlock) => {
-    if (b.isPlanned) return false;
-    if (b.id.startsWith('taf_run_') && !completedRunIds.has(b.id)) return false;
-    return true;
-  };
-
-  const routineMap = new Map<string, RoutineTrainingBlock>();
-  (remote.tafAppData.routineBlocks ?? [])
-    .filter(isValidCompletedBlock)
-    .forEach((b) => routineMap.set(b.id, b));
-  local.routineBlocks
-    .filter(isValidCompletedBlock)
-    .forEach((b) => routineMap.set(b.id, b));
-  const mergedRoutineBlocks = Array.from(routineMap.values())
-    .sort((a, b) =>
-      `${b.dateIso}_${String(b.startMin).padStart(4, '0')}`.localeCompare(
-        `${a.dateIso}_${String(a.startMin).padStart(4, '0')}`
-      )
-    )
-    .slice(0, 45);
-
+function runBlock(run: RunWorkout, dateIso: string, startMin: number, dur: number): RoutineTrainingBlock {
+  const blockDur = Math.max(15, dur);
+  const start = Math.min(startMin, 1440 - blockDur);
   return {
-    ...local,
-    vdot: mergedVdot,
-    runWorkouts: mergedRuns,
-    strengthTemplates: mergedTemplates,
-    strengthHistory: mergedStrength,
-    tafHistory: mergedTafHistory,
-    tafTrainingStatus: { lastDoneDate: mergedLastDone },
-    routineBlocks: mergedRoutineBlocks,
-    weeklySplitPreset: mergedSplit,
-    preferredTrainingStartMin: mergedStartMin,
-    deletedTafIds: Array.from(deletedSet),
+    id: `taf_run_${run.id}`,
+    dayKey: weekdayKeyFromIso(dateIso),
+    dateIso,
+    label: `Corrida Sem ${run.week} · ${run.code}`,
+    startMin: start,
+    endMin: start + blockDur,
+    durationMin: dur,
+    note: `${dur} min · ${run.prescription.slice(0, 60)} (App TAF)`,
+    category: 'training',
+    source: 'taf_app',
+    isPlanned: false,
+  };
+}
+
+/** Registra ou desfaz uma corrida, mantendo rotina e dia concluído coerentes. */
+export function applyRunUpdate(
+  prev: TafAppState,
+  workoutId: string,
+  newStatus: RunStatus,
+  notes: string,
+  options: { durationMin?: number; completedDateIso?: string; now: Date }
+): TafAppState {
+  const today = formatLocalIsoDate(options.now);
+  const nowMin = options.now.getHours() * 60 + options.now.getMinutes();
+  const current = prev.runWorkouts.find((r) => r.id === workoutId);
+  if (!current) return prev;
+  const isCompleted = newStatus === 'FEITO' || newStatus === 'PARCIAL';
+  const wasCompleted = current.status === 'FEITO' || current.status === 'PARCIAL';
+  const chosen = parseDateToIso(options.completedDateIso ?? '');
+  let date = chosen ?? (wasCompleted ? current.completedDate : null) ?? today;
+  if (date > today) date = today;
+
+  let nextRun: RunWorkout;
+  let block: RoutineTrainingBlock | null = null;
+  if (isCompleted) {
+    const dur = Math.min(
+      300,
+      Math.max(1, Math.round(options.durationMin ?? current.durationMin ?? estimateRunDurationMinutes(current.prescription, prev.vdot)))
+    );
+    // Hora real só quando o registro é de hoje; em outro dia vale o horário habitual.
+    const startMin =
+      current.startMin ?? (date === today ? Math.max(0, nowMin - dur) : prev.preferredTrainingStartMin);
+    nextRun = {
+      ...current,
+      status: newStatus,
+      notes: notes.trim(),
+      completedDate: date,
+      durationMin: dur,
+      startMin,
+      skippedDate: null,
+      updatedAt: options.now.getTime(),
+    };
+    block = runBlock(nextRun, date, startMin, dur);
+  } else {
+    nextRun = {
+      ...current,
+      status: newStatus,
+      notes: notes.trim(),
+      completedDate: null,
+      durationMin: null,
+      startMin: null,
+      skippedDate: newStatus === 'PULADO' ? (current.skippedDate ?? today) : null,
+      updatedAt: options.now.getTime(),
+    };
+  }
+
+  const runWorkouts = refreshPlan(
+    prev.runWorkouts.map((r) => (r.id === workoutId ? nextRun : r)),
+    prev.vdot
+  );
+  const otherBlocks = prev.routineBlocks.filter((b) => b.id !== `taf_run_${workoutId}`);
+  const recorded = latestRecordedDate(runWorkouts, prev.strengthHistory, today);
+  const lastDone = prev.tafTrainingStatus.lastDoneDate;
+  // Desfazer o treino que marcou o dia volta para o último dia realmente treinado.
+  const lastDoneDate =
+    wasCompleted && lastDone === current.completedDate
+      ? recorded
+      : [lastDone, recorded].filter((d): d is string => Boolean(d)).sort().pop() ?? null;
+  return {
+    ...prev,
+    runWorkouts,
+    routineBlocks: block ? [block, ...otherBlocks].slice(0, 60) : otherBlocks,
+    tafTrainingStatus: { lastDoneDate },
   };
 }
 
 export function useTafStore() {
-  const [state, setState] = useState<TafAppState>(() => loadSavedState());
-  const [authConfig, setAuthConfig] = useState<SupabaseConfig>(() => loadSavedAuth());
-  const [syncState, setSyncState] = useState<SyncUiState>({
-    isSyncing: false,
-    message: null,
-    isError: false,
-  });
-  const [activeWorkout, setActiveWorkout] = useState<ActiveWorkoutState | null>(null);
-  const [activeGuidedRun, setActiveGuidedRun] = useState<GuidedRunState | null>(null);
+  const [state, setState] = useState<TafAppState>(loadSavedState);
+  const [authConfig, setAuthConfig] = useState<SupabaseConfig>(loadSavedAuth);
+  const [syncState, setSyncState] = useState<SyncUiState>({ isSyncing: false, message: null, isError: false });
+  const [storageError, setStorageError] = useState(false);
+  const [live] = useState(loadLive);
+  const [activeWorkout, setActiveWorkoutState] = useState<ActiveWorkoutState | null>(live.workout);
+  const [activeGuidedRun, setActiveGuidedRunState] = useState<GuidedRunState | null>(live.guided);
+  /** Treino aberto na tela. Um treino restaurado começa minimizado, com o botão "Retomar". */
+  const [liveScreen, setLiveScreen] = useState<'workout' | 'guided' | null>(null);
+  const [todayIso, setTodayIso] = useState(() => formatLocalIsoDate(new Date()));
 
+  // As referências são a fonte da verdade: ficam em dia mesmo antes do React redesenhar.
   const stateRef = useRef(state);
-  stateRef.current = state;
   const authRef = useRef(authConfig);
-  authRef.current = authConfig;
+  const workoutRef = useRef(activeWorkout);
+  const guidedRef = useRef(activeGuidedRun);
   const syncingRef = useRef(false);
   const autoSyncTimerRef = useRef<number | null>(null);
 
-  const mutateAndSave = useCallback((updater: (prev: TafAppState) => TafAppState) => {
-    setState((prev) => {
-      const next = updater(prev);
-      stateRef.current = next;
-      try {
-        localStorage.setItem(STATE_STORAGE_KEY, JSON.stringify(next));
-      } catch {
-        // Ignore storage quota errors
-      }
-      return next;
-    });
+  const commitState = useCallback((next: TafAppState) => {
+    stateRef.current = next;
+    setState(next);
+    setStorageError(!writeKey(STATE_STORAGE_KEY, JSON.stringify(next)));
   }, []);
 
-  const saveAuth = useCallback((nextAuth: SupabaseConfig) => {
-    authRef.current = nextAuth;
-    setAuthConfig(nextAuth);
-    try {
-      localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(nextAuth));
-    } catch {
-      // Ignore
-    }
+  const saveAuth = useCallback((next: SupabaseConfig) => {
+    authRef.current = next;
+    setAuthConfig(next);
+    writeKey(AUTH_STORAGE_KEY, JSON.stringify(next));
   }, []);
+
+  const persistLive = useCallback(() => {
+    const payload =
+      workoutRef.current || guidedRef.current
+        ? JSON.stringify({ workout: workoutRef.current, guided: guidedRef.current })
+        : null;
+    writeKey(LIVE_STORAGE_KEY, payload);
+  }, []);
+
+  const setActiveWorkout = useCallback(
+    (next: ActiveWorkoutState | null, persist = true) => {
+      workoutRef.current = next;
+      setActiveWorkoutState(next);
+      if (persist) persistLive();
+    },
+    [persistLive]
+  );
+
+  const setActiveGuidedRun = useCallback(
+    (next: GuidedRunState | null, persist = true) => {
+      guidedRef.current = next;
+      setActiveGuidedRunState(next);
+      if (persist) persistLive();
+    },
+    [persistLive]
+  );
+
+  // -------------------------------------------------------------------------
+  // Sincronização
+  // -------------------------------------------------------------------------
 
   const performSync = useCallback(
-    async (initialConfig: SupabaseConfig, silent = false, preferLocal = false) => {
-      if (syncingRef.current) return;
+    async (silent: boolean): Promise<void> => {
+      const config = authRef.current;
+      if (syncingRef.current || !config.accessToken || !config.supabaseUrl) return;
       syncingRef.current = true;
       setSyncState((prev) =>
         silent
@@ -345,195 +419,270 @@ export function useTafStore() {
           : { isSyncing: true, message: 'Sincronizando dados do TAF...', isError: false }
       );
 
-      let activeConfig = initialConfig;
-      try {
-        let remote: RemoteTafPayload;
+      /** Renova a sessão uma vez se o token tiver vencido. */
+      const withSession = async <T,>(call: (token: string) => Promise<T>): Promise<T> => {
         try {
-          remote = await pullTafPayload(
-            activeConfig.supabaseUrl,
-            activeConfig.supabaseAnonKey,
-            activeConfig.accessToken
-          );
+          return await call(authRef.current.accessToken);
         } catch (err) {
-          if (err instanceof SupabaseSyncError && err.statusCode === 401 && activeConfig.refreshToken) {
-            const refreshed = await refreshSupabaseSession(
-              activeConfig.supabaseUrl,
-              activeConfig.supabaseAnonKey,
-              activeConfig.refreshToken,
-              activeConfig.userEmail
+          const auth = authRef.current;
+          if (!(err instanceof SupabaseSyncError) || err.statusCode !== 401) throw err;
+          try {
+            if (!auth.refreshToken) throw err;
+            const fresh = await refreshSupabaseSession(
+              auth.supabaseUrl,
+              auth.supabaseAnonKey,
+              auth.refreshToken,
+              auth.userEmail
             );
-            activeConfig = {
-              ...activeConfig,
-              accessToken: refreshed.accessToken,
-              refreshToken: refreshed.refreshToken,
-              userEmail: refreshed.email,
-            };
-            saveAuth(activeConfig);
-            remote = await pullTafPayload(
-              activeConfig.supabaseUrl,
-              activeConfig.supabaseAnonKey,
-              activeConfig.accessToken
-            );
-          } else {
-            throw err;
+            saveAuth({ ...auth, accessToken: fresh.accessToken, refreshToken: fresh.refreshToken, userEmail: fresh.email });
+          } catch (refreshErr) {
+            if (refreshErr instanceof SupabaseSyncError && refreshErr.statusCode === 401) {
+              saveAuth({ ...auth, accessToken: '', refreshToken: '' });
+            }
+            throw refreshErr;
           }
+          return call(authRef.current.accessToken);
         }
+      };
 
-        const merged = mergeRemoteAndLocal(stateRef.current, remote, preferLocal);
-        const blocksToPush = effectiveRoutineBlocksForSync(merged);
-        const appDataToPush: RemoteTafAppData = {
-          vdot: merged.vdot,
-          runWorkouts: merged.runWorkouts,
-          strengthTemplates: merged.strengthTemplates,
-          strengthHistory: merged.strengthHistory,
-          routineBlocks: blocksToPush,
-          weeklySplitPreset: merged.weeklySplitPreset,
-          preferredTrainingStartMin: merged.preferredTrainingStartMin,
-          deletedTafIds: merged.deletedTafIds,
-        };
-
-        const serverTime = await pushTafPayload(
-          activeConfig.supabaseUrl,
-          activeConfig.supabaseAnonKey,
-          activeConfig.accessToken,
-          merged.tafHistory,
-          merged.tafTrainingStatus,
-          appDataToPush
+      let again = false;
+      try {
+        const remote = await withSession((token) =>
+          pullTafPayload(config.supabaseUrl, config.supabaseAnonKey, token)
         );
+        if (authRef.current.userEmail !== config.userEmail) return;
+        const before = stateRef.current;
+        const merged = applyComeback(
+          mergeRemoteAndLocal(before, remote),
+          formatLocalIsoDate(new Date())
+        );
+        const blocks = effectiveRoutineBlocksForSync(merged);
+        const appData = toRemoteAppData(merged, blocks);
+        const serverTime = await withSession((token) =>
+          pushTafPayload(
+            config.supabaseUrl,
+            config.supabaseAnonKey,
+            token,
+            merged.tafHistory,
+            merged.tafTrainingStatus,
+            appData
+          )
+        );
+        if (authRef.current.userEmail !== config.userEmail) return;
 
-        const now = new Date();
-        const nowLabel = `${String(now.getDate()).padStart(2, '0')}/${String(now.getMonth() + 1).padStart(2, '0')} ${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
-        mutateAndSave(() => ({
+        const synced: TafAppState = {
           ...merged,
-          lastSyncedAt: serverTime ?? nowLabel,
-        }));
-
+          lastSyncedAt: serverTime ?? new Date().toISOString(),
+          pendingSync: false,
+          syncedSimIds: merged.tafHistory.map((s) => s.id),
+          syncedDoneDate: merged.tafTrainingStatus.lastDoneDate,
+        };
+        // O usuário mexeu em algo durante o envio? Junta de novo e reenvia em seguida.
+        again = stateRef.current !== before;
+        if (again) {
+          const sentPayload: RemoteTafPayload = {
+            tafHistory: merged.tafHistory,
+            tafTrainingStatus: merged.tafTrainingStatus,
+            tafAppData: appData,
+            updatedAt: serverTime,
+          };
+          const current: TafAppState = { ...stateRef.current, lastSyncedAt: synced.lastSyncedAt };
+          commitState({
+            ...mergeRemoteAndLocal(current, sentPayload),
+            pendingSync: true,
+            syncedSimIds: synced.syncedSimIds,
+            syncedDoneDate: synced.syncedDoneDate,
+          });
+        } else {
+          commitState(synced);
+        }
         setSyncState({
           isSyncing: false,
-          message: `Sincronizado com o QG em ${nowLabel} (${blocksToPush.length} blocos na Rotina · ${merged.tafHistory.length} simulados).`,
+          message: silent ? null : `Sincronizado com o QG: ${merged.tafHistory.length} simulados e ${blocks.length} blocos na Rotina.`,
           isError: false,
         });
       } catch (err) {
-        if (silent) {
-          setSyncState((prev) => ({ ...prev, isSyncing: false }));
-        } else {
-          setSyncState({
-            isSyncing: false,
-            message: err instanceof Error ? err.message : 'Erro ao sincronizar com o Supabase.',
-            isError: true,
-          });
-        }
+        const message = err instanceof Error ? err.message : 'Erro ao sincronizar com o servidor.';
+        const expired = err instanceof SupabaseSyncError && err.statusCode === 401;
+        const offline = err instanceof SupabaseSyncError && err.statusCode === 0;
+        setSyncState((prev) =>
+          silent && offline
+            ? { ...prev, isSyncing: false }
+            : { isSyncing: false, message: expired ? 'Sua sessão expirou. Entre de novo na conta; os dados continuam neste aparelho.' : message, isError: true }
+        );
+        // Sem nuvem, o ajuste de retorno ainda precisa valer neste aparelho.
+        const adjusted = applyComeback(stateRef.current, formatLocalIsoDate(new Date()));
+        if (adjusted !== stateRef.current) commitState(adjusted);
       } finally {
         syncingRef.current = false;
+        if (again) window.setTimeout(() => void performSync(true), 800);
       }
     },
-    [mutateAndSave, saveAuth]
+    [commitState, saveAuth]
   );
 
   const triggerAutoSync = useCallback(
-    (delayMs = 1200, preferLocal = true) => {
-      const cfg = authRef.current;
-      if (!cfg.supabaseUrl || !cfg.supabaseAnonKey || !cfg.accessToken) return;
-      if (autoSyncTimerRef.current !== null) {
-        window.clearTimeout(autoSyncTimerRef.current);
-      }
+    (delayMs = 1200) => {
+      if (!authRef.current.accessToken) return;
+      if (autoSyncTimerRef.current !== null) window.clearTimeout(autoSyncTimerRef.current);
       autoSyncTimerRef.current = window.setTimeout(() => {
-        const latestCfg = authRef.current;
-        if (latestCfg.accessToken && !syncingRef.current) {
-          void performSync(latestCfg, true, preferLocal);
-        }
+        autoSyncTimerRef.current = null;
+        // Uma sincronização em andamento percebe a mudança e reenvia sozinha.
+        void performSync(true);
       }, delayMs);
     },
     [performSync]
   );
 
+  /** Toda alteração feita pelo usuário passa por aqui: salva, marca como pendente e envia. */
+  const mutate = useCallback(
+    (updater: (prev: TafAppState) => TafAppState) => {
+      const next = updater(stateRef.current);
+      if (next === stateRef.current) return;
+      commitState({ ...next, pendingSync: true });
+      triggerAutoSync();
+    },
+    [commitState, triggerAutoSync]
+  );
+
   useEffect(() => {
-    const cfg = authRef.current;
-    if (cfg.supabaseUrl && cfg.supabaseAnonKey && cfg.accessToken) {
-      triggerAutoSync(800, false);
+    // Regrava já migrado e trata uma parada longa.
+    if (authRef.current.accessToken) {
+      commitState(stateRef.current);
+      triggerAutoSync(800);
+    } else {
+      commitState(applyComeback(stateRef.current, formatLocalIsoDate(new Date())));
     }
+
+    const wake = () => {
+      setTodayIso(formatLocalIsoDate(new Date()));
+      if (document.visibilityState === 'visible') triggerAutoSync(600);
+    };
+    const online = () => triggerAutoSync(600);
+    const clock = window.setInterval(() => setTodayIso(formatLocalIsoDate(new Date())), 30000);
+    document.addEventListener('visibilitychange', wake);
+    window.addEventListener('online', online);
     return () => {
+      window.clearInterval(clock);
+      document.removeEventListener('visibilitychange', wake);
+      window.removeEventListener('online', online);
       if (autoSyncTimerRef.current !== null) window.clearTimeout(autoSyncTimerRef.current);
     };
-  }, [triggerAutoSync]);
+  }, [commitState, triggerAutoSync]);
 
-  // Active workout timer loop
+  // -------------------------------------------------------------------------
+  // Cronômetros
+  // -------------------------------------------------------------------------
+
+  const hasWorkout = Boolean(activeWorkout);
+  const guidedRunning = Boolean(activeGuidedRun?.isRunning);
+
+  const tickWorkout = useCallback(() => {
+    const w = workoutRef.current;
+    if (!w) return;
+    const now = Date.now();
+    const elapsed = Math.floor((now - w.startedAt) / 1000);
+    const rest = w.restEndsAt === null ? 0 : Math.max(0, Math.ceil((w.restEndsAt - now) / 1000));
+    const restDone = w.restEndsAt !== null && rest === 0;
+    if (elapsed === w.elapsedSeconds && rest === w.restRemainingSeconds && !restDone) return;
+    setActiveWorkout(
+      {
+        ...w,
+        elapsedSeconds: elapsed,
+        restRemainingSeconds: rest,
+        restEndsAt: restDone ? null : w.restEndsAt,
+        isRestRunning: w.restEndsAt !== null && !restDone,
+      },
+      restDone || elapsed % 10 === 0
+    );
+    if (restDone) notifyStepAlert();
+  }, [setActiveWorkout]);
+
+  const tickGuided = useCallback(() => {
+    const g = guidedRef.current;
+    if (!g?.isRunning) return;
+    const { next, events } = tickGuidedRun(g, Date.now());
+    if (
+      next.stepRemainingSeconds === g.stepRemainingSeconds &&
+      next.totalElapsedSeconds === g.totalElapsedSeconds &&
+      !events.length
+    ) {
+      return;
+    }
+    setActiveGuidedRun(next, events.length > 0 || next.totalElapsedSeconds % 10 === 0);
+    for (const event of events) {
+      if (event.type !== 'TEN') notifyStepAlert();
+      if (!g.voiceEnabled) continue;
+      if (event.type === 'TEN') speakPtBr('Dez segundos');
+      if (event.type === 'STEP') speakPtBr(`${event.step.title}. ${event.step.targetLabel}`);
+      if (event.type === 'DONE') speakPtBr('Treino concluído! Salve o registro.');
+    }
+  }, [setActiveGuidedRun]);
+
   useEffect(() => {
-    if (!activeWorkout) return;
-    const id = window.setInterval(() => {
-      let restDone = false;
-      setActiveWorkout((prev) => {
-        if (!prev) return null;
-        const nextRest =
-          prev.isRestRunning && prev.restRemainingSeconds > 0
-            ? prev.restRemainingSeconds - 1
-            : prev.restRemainingSeconds;
-        const stillRunning = prev.isRestRunning && nextRest > 0;
-        if (prev.isRestRunning && nextRest === 0) restDone = true;
-        return {
-          ...prev,
-          elapsedSeconds: prev.elapsedSeconds + 1,
-          restRemainingSeconds: nextRest,
-          isRestRunning: stillRunning,
-        };
-      });
-      if (restDone) notifyStepAlert();
-    }, 1000);
+    if (!hasWorkout) return;
+    const id = window.setInterval(tickWorkout, 250);
     return () => window.clearInterval(id);
-  }, [Boolean(activeWorkout)]);
+  }, [hasWorkout, tickWorkout]);
 
-  // Guided run coach loop
   useEffect(() => {
-    if (!activeGuidedRun) return;
-    const id = window.setInterval(() => {
-      let announcement: string | null = null;
-      let shouldAlert = false;
-      setActiveGuidedRun((prev) => {
-        if (!prev || !prev.isRunning) return prev;
-        const nextElapsed = prev.totalElapsedSeconds + 1;
-        const nextRem = prev.stepRemainingSeconds - 1;
-
-        if (nextRem === 10 && prev.voiceEnabled) {
-          announcement = 'Dez segundos';
-        }
-        if (nextRem <= 0) {
-          shouldAlert = true;
-          const nextIdx = prev.currentStepIndex + 1;
-          if (nextIdx < prev.steps.length) {
-            const nextStep = prev.steps[nextIdx];
-            if (prev.voiceEnabled) announcement = `${nextStep.title}. ${nextStep.targetLabel}`;
-            return {
-              ...prev,
-              currentStepIndex: nextIdx,
-              stepRemainingSeconds: nextStep.durationSeconds,
-              totalElapsedSeconds: nextElapsed,
-              completedStepCount: Math.max(prev.completedStepCount, nextIdx),
-            };
-          }
-          if (prev.voiceEnabled) announcement = 'Treino concluído! Excelente trabalho.';
-          return {
-            ...prev,
-            stepRemainingSeconds: 0,
-            totalElapsedSeconds: nextElapsed,
-            isRunning: false,
-            completedStepCount: prev.steps.length,
-          };
-        }
-        return {
-          ...prev,
-          stepRemainingSeconds: nextRem,
-          totalElapsedSeconds: nextElapsed,
-        };
-      });
-      if (shouldAlert) notifyStepAlert();
-      if (announcement) speakPtBr(announcement);
-    }, 1000);
+    if (!guidedRunning) return;
+    const id = window.setInterval(tickGuided, 250);
     return () => window.clearInterval(id);
-  }, [Boolean(activeGuidedRun)]);
+  }, [guidedRunning, tickGuided]);
 
-  const todayIso = formatLocalIsoDate(new Date());
-  const todayBr = formatBrDate(new Date());
-  const todayDayKey = weekdayKey(new Date());
+  useEffect(() => {
+    const on = guidedRunning || (hasWorkout && liveScreen === 'workout');
+    void setKeepAwake(on);
+    return () => {
+      if (on) void setKeepAwake(false);
+    };
+  }, [guidedRunning, hasWorkout, liveScreen]);
+
+  // Com o app em segundo plano, quem avisa é a notificação do sistema.
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void clearLiveAlerts();
+        tickWorkout();
+        tickGuided();
+        if (guidedRef.current?.isRunning) void setKeepAwake(true);
+        return;
+      }
+      persistLive();
+      const alerts: LiveAlert[] = [];
+      const w = workoutRef.current;
+      if (w?.restEndsAt) {
+        alerts.push({ at: w.restEndsAt, title: 'Descanso encerrado', body: 'Hora da próxima série.' });
+      }
+      const g = guidedRef.current;
+      if (g?.isRunning && g.stepEndsAt !== null) {
+        let at = g.stepEndsAt;
+        for (let i = g.currentStepIndex + 1; i <= g.steps.length; i++) {
+          const step = g.steps[i];
+          alerts.push(
+            step
+              ? { at, title: step.title, body: step.targetLabel }
+              : { at, title: 'Treino concluído!', body: 'Abra o app para salvar o registro.' }
+          );
+          if (step) at += step.durationSeconds * 1000;
+        }
+      }
+      void scheduleLiveAlerts(alerts);
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, [persistLive, tickGuided, tickWorkout]);
+
+  // -------------------------------------------------------------------------
+  // Dados derivados
+  // -------------------------------------------------------------------------
+
+  const today = useMemo(() => {
+    const [y, m, d] = todayIso.split('-').map(Number);
+    return new Date(y, m - 1, d, 12);
+  }, [todayIso]);
+  const todayDayKey = weekdayKey(today);
   const effectiveTodayReadiness: ReadinessLevel =
     state.todayReadinessDate === todayIso ? state.todayReadiness : 'NORMAL';
 
@@ -543,298 +692,244 @@ export function useTafStore() {
         state.weeklySplitPreset,
         state.runWorkouts,
         state.tafHistory,
-        state.strengthTemplates
+        state.strengthTemplates,
+        today,
+        state.examDate
       ),
-    [state.weeklySplitPreset, state.runWorkouts, state.tafHistory, state.strengthTemplates, todayIso]
+    [state.weeklySplitPreset, state.runWorkouts, state.tafHistory, state.strengthTemplates, state.examDate, today]
+  );
+
+  const examPlan = useMemo(
+    () => planForExam(state.runWorkouts, state.examDate, todayIso),
+    [state.runWorkouts, state.examDate, todayIso]
   );
 
   const todaySlot = weeklyPlan.find((s) => s.dayKey === todayDayKey);
   const todayLinkedRun = todaySlot?.linkedRunId
-    ? state.runWorkouts.find((r) => r.id === todaySlot.linkedRunId) ?? null
+    ? (state.runWorkouts.find((r) => r.id === todaySlot.linkedRunId) ?? null)
     : null;
   const isDoneToday = todayLinkedRun
     ? todayLinkedRun.status === 'FEITO' || todayLinkedRun.status === 'PARCIAL'
     : state.tafTrainingStatus.lastDoneDate === todayIso;
 
-  const nextPendingRun = useMemo(
-    () => state.runWorkouts.find((r) => r.status === 'PENDENTE') ?? null,
-    [state.runWorkouts]
+  /** Próxima corrida da agenda; se a semana acabou, a primeira pendente do plano. */
+  const nextPendingRun = useMemo(() => {
+    const order = ['seg', 'ter', 'qua', 'qui', 'sex', 'sab', 'dom'];
+    const upcoming = weeklyPlan
+      .filter((s) => s.linkedRunId && s.runStatus === 'PENDENTE' && order.indexOf(s.dayKey) >= order.indexOf(todayDayKey))
+      .map((s) => state.runWorkouts.find((r) => r.id === s.linkedRunId))
+      .find((r) => r?.status === 'PENDENTE');
+    if (upcoming) return upcoming;
+    return (
+      state.runWorkouts.find(
+        (r) => r.status === 'PENDENTE' && (!examPlan || examPlan.weeks.includes(r.week))
+      ) ??
+      state.runWorkouts.find((r) => r.status === 'PENDENTE') ??
+      null
+    );
+  }, [weeklyPlan, state.runWorkouts, todayDayKey, examPlan]);
+
+  /** Parada longa em andamento: dias sem correr e VDOT sugerido para a volta. */
+  const comeback = useMemo(() => {
+    const last = lastRunDate(state.runWorkouts);
+    const active = state.runWorkouts.some((r) => r.status === 'PENDENTE' && r.adaptation === 'RETORNO');
+    if (!active || !last || last !== state.comebackHandledFor) return null;
+    const daysOff = daysBetween(last, todayIso);
+    if (daysOff < 10) return null;
+    return { daysOff, suggestedVdot: clampVdot(state.vdot * detrainingFactor(daysOff)) };
+  }, [state.runWorkouts, state.comebackHandledFor, state.vdot, todayIso]);
+
+  /** Dias desde o último teste de corrida (teste avulso ou simulado). */
+  const daysSinceRunTest = useMemo(() => {
+    const dates = [
+      ...(state.vdotHistory ?? []).filter((v) => v.source === 'teste').map((v) => parseDateToIso(v.dateStr)),
+      ...state.tafHistory.filter((s) => s.corrida > 0).map((s) => parseDateToIso(s.data)),
+    ]
+      .filter((d): d is string => Boolean(d))
+      .sort();
+    const last = dates[dates.length - 1];
+    return last ? Math.max(0, daysBetween(last, todayIso)) : null;
+  }, [state.vdotHistory, state.tafHistory, todayIso]);
+
+  const strengthContext = useMemo<StrengthContext>(
+    () => ({
+      genero: state.genero,
+      tafHistory: state.tafHistory,
+      strengthHistory: state.strengthHistory,
+      readiness: effectiveTodayReadiness,
+      date: today,
+    }),
+    [state.genero, state.tafHistory, state.strengthHistory, effectiveTodayReadiness, today]
+  );
+  /** Ficha como será executada hoje: nível, semana do ciclo e energia do dia. */
+  const previewTemplate = useCallback(
+    (template: WorkoutTemplate) => adaptTemplate(template, strengthContext),
+    [strengthContext]
   );
 
+  // -------------------------------------------------------------------------
+  // Ações
+  // -------------------------------------------------------------------------
+
   const setTodayReadiness = useCallback(
-    (level: ReadinessLevel) => {
-      const today = formatLocalIsoDate(new Date());
-      mutateAndSave((prev) => ({ ...prev, todayReadiness: level, todayReadinessDate: today }));
-    },
-    [mutateAndSave]
+    (level: ReadinessLevel) =>
+      mutate((prev) => ({
+        ...prev,
+        todayReadiness: level,
+        todayReadinessDate: formatLocalIsoDate(new Date()),
+      })),
+    [mutate]
   );
 
   const setWeeklySplitPreset = useCallback(
-    (preset: WeeklySplitPreset) => {
-      mutateAndSave((prev) => ({ ...prev, weeklySplitPreset: preset }));
-      triggerAutoSync();
-    },
-    [mutateAndSave, triggerAutoSync]
+    (preset: WeeklySplitPreset) =>
+      mutate((prev) => ({
+        ...prev,
+        weeklySplitPreset: preset,
+        settingsAt: { ...prev.settingsAt, split: Date.now() },
+      })),
+    [mutate]
   );
 
   const setPreferredTrainingStartMin = useCallback(
     (startMin: number) => {
-      const clamped = Math.min(1320, Math.max(300, startMin));
-      mutateAndSave((prev) => ({ ...prev, preferredTrainingStartMin: clamped }));
-      triggerAutoSync();
+      if (!Number.isFinite(startMin)) return;
+      mutate((prev) => ({
+        ...prev,
+        preferredTrainingStartMin: Math.min(1320, Math.max(240, Math.round(startMin))),
+        settingsAt: { ...prev.settingsAt, startMin: Date.now() },
+      }));
     },
-    [mutateAndSave, triggerAutoSync]
+    [mutate]
   );
 
-  const toggleTodayTafDone = useCallback(() => {
-    const now = new Date();
-    const today = formatLocalIsoDate(now);
-    const dayKey = weekdayKey(now);
-    const nowMin = now.getHours() * 60 + now.getMinutes();
-
-    mutateAndSave((prev) => {
-      const planNow = buildWeeklyPlan(
-        prev.weeklySplitPreset,
-        prev.runWorkouts,
-        prev.tafHistory,
-        prev.strengthTemplates,
-        now
-      );
-      const todaySlot = planNow.find((s) => s.dayKey === dayKey);
-      const todayRunId = todaySlot?.linkedRunId ?? null;
-      const todayRun = todayRunId ? prev.runWorkouts.find((r) => r.id === todayRunId) ?? null : null;
-
-      const isCurrentlyDone = todayRun
-        ? todayRun.status === 'FEITO' || todayRun.status === 'PARCIAL'
-        : prev.tafTrainingStatus.lastDoneDate === today;
-
-      let nextRuns = prev.runWorkouts;
-      let nextBlocks = prev.routineBlocks;
-
-      if (todayRun) {
-        if (!isCurrentlyDone) {
-          const dur = Math.min(
-            240,
-            Math.max(15, todayRun.durationMin ?? estimateRunDurationMinutes(todayRun.prescription))
-          );
-          const endMin = Math.min(1440, Math.max(dur, nowMin));
-          const startMin = todayRun.startMin ?? Math.max(0, endMin - dur);
-          const newBlock: RoutineTrainingBlock = {
-            id: `taf_run_${todayRun.id}`,
-            dayKey,
-            dateIso: today,
-            label: `Corrida Sem ${todayRun.week} · ${todayRun.code}`,
-            startMin,
-            endMin: Math.min(1440, startMin + dur),
-            durationMin: dur,
-            note: `${dur} min · ${todayRun.prescription.slice(0, 60)} (App TAF)`,
-            category: 'training',
-            source: 'taf_app',
-            isPlanned: false,
-          };
-          nextRuns = prev.runWorkouts.map((r) =>
-            r.id === todayRun.id
-              ? { ...r, status: 'FEITO', completedDate: today, durationMin: dur, startMin }
-              : r
-          );
-          nextBlocks = [
-            newBlock,
-            ...prev.routineBlocks.filter((b) => b.id !== newBlock.id),
-          ].slice(0, 60);
-        } else if (todayRun.completedDate === today) {
-          nextRuns = prev.runWorkouts.map((r) =>
-            r.id === todayRun.id
-              ? { ...r, status: 'PENDENTE', completedDate: null, durationMin: null, startMin: null }
-              : r
-          );
-          nextBlocks = prev.routineBlocks.filter((b) => b.id !== `taf_run_${todayRun.id}`);
-        }
-      }
-
-      return {
+  const setExamDate = useCallback(
+    (iso: string | null) =>
+      mutate((prev) => ({
         ...prev,
-        runWorkouts: nextRuns,
-        routineBlocks: nextBlocks,
-        tafTrainingStatus: {
-          lastDoneDate: isCurrentlyDone ? null : today,
-        },
-      };
-    });
-    triggerAutoSync();
-  }, [mutateAndSave, triggerAutoSync]);
+        examDate: iso ? parseDateToIso(iso) : null,
+        settingsAt: { ...prev.settingsAt, exam: Date.now() },
+      })),
+    [mutate]
+  );
+
+  const setGenero = useCallback(
+    (genero: Genero) =>
+      mutate((prev) =>
+        prev.genero === genero
+          ? prev
+          : { ...prev, genero, settingsAt: { ...prev.settingsAt, genero: Date.now() } }
+      ),
+    [mutate]
+  );
+
+  /** Marca ou desmarca o treino de hoje. Devolve um aviso quando não dá para desmarcar. */
+  const toggleTodayTafDone = useCallback((): string | null => {
+    const now = new Date();
+    const iso = formatLocalIsoDate(now);
+    const prev = stateRef.current;
+    const slot = buildWeeklyPlan(
+      prev.weeklySplitPreset,
+      prev.runWorkouts,
+      prev.tafHistory,
+      prev.strengthTemplates,
+      now,
+      prev.examDate
+    ).find((s) => s.dayKey === weekdayKey(now));
+    const run = slot?.linkedRunId ? prev.runWorkouts.find((r) => r.id === slot.linkedRunId) : null;
+
+    if (run) {
+      const done = run.status === 'FEITO' || run.status === 'PARCIAL';
+      mutate((st) => applyRunUpdate(st, run.id, done ? 'PENDENTE' : 'FEITO', run.notes, { now }));
+      return null;
+    }
+    if (prev.tafTrainingStatus.lastDoneDate !== iso) {
+      mutate((st) => ({ ...st, tafTrainingStatus: { lastDoneDate: iso } }));
+      return null;
+    }
+    const recorded = latestRecordedDate(prev.runWorkouts, prev.strengthHistory, iso);
+    if (recorded === iso) {
+      return 'Há um treino registrado hoje. Para desfazer, exclua o registro na aba do treino.';
+    }
+    mutate((st) => ({ ...st, tafTrainingStatus: { lastDoneDate: recorded } }));
+    return null;
+  }, [mutate]);
 
   const updateRunWorkout = useCallback(
-    (
-      workoutId: string,
-      newStatus: RunStatus,
-      notes: string,
-      durationMin?: number,
-      completedDateIso?: string
-    ) => {
-      const now = new Date();
-      const today = formatLocalIsoDate(now);
-      const dayKey = weekdayKey(now);
-      const nowMin = now.getHours() * 60 + now.getMinutes();
-
-      const parseLocalIsoDate = (iso: string | undefined): Date | null => {
-        if (!iso) return null;
-        const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso.trim());
-        if (!match) return null;
-        const y = Number(match[1]);
-        const m = Number(match[2]);
-        const d = Number(match[3]);
-        const dt = new Date(y, m - 1, d);
-        if (dt.getFullYear() !== y || dt.getMonth() !== m - 1 || dt.getDate() !== d) return null;
-        return dt;
-      };
-
-      mutateAndSave((prev) => {
-        const previousRun = prev.runWorkouts.find((item) => item.id === workoutId) ?? null;
-        const isCompleted = newStatus === 'FEITO' || newStatus === 'PARCIAL';
-        const parsedCustom = parseLocalIsoDate(completedDateIso);
-        const resolvedDate: string | null = isCompleted
-          ? parsedCustom
-            ? completedDateIso!.trim()
-            : previousRun?.completedDate ?? today
-          : null;
-        let updatedBlock: RoutineTrainingBlock | null = null;
-
-        const nextRuns = prev.runWorkouts.map((item) => {
-          if (item.id !== workoutId) return item;
-          if (isCompleted && resolvedDate) {
-            const parsedDate = parseLocalIsoDate(resolvedDate);
-            const blockDayKey = parsedDate ? weekdayKey(parsedDate) : dayKey;
-            const dur = Math.min(
-              240,
-              Math.max(15, durationMin ?? item.durationMin ?? estimateRunDurationMinutes(item.prescription))
-            );
-            const endMin = Math.min(1440, Math.max(dur, nowMin));
-            const startMin = item.startMin ?? Math.max(0, endMin - dur);
-            updatedBlock = {
-              id: `taf_run_${item.id}`,
-              dayKey: blockDayKey,
-              dateIso: resolvedDate,
-              label: `Corrida Sem ${item.week} · ${item.code}`,
-              startMin,
-              endMin: Math.min(1440, startMin + dur),
-              durationMin: dur,
-              note: `${dur} min · ${item.prescription.slice(0, 60)} (App TAF)`,
-              category: 'training',
-              source: 'taf_app',
-              isPlanned: false,
-            };
-            return {
-              ...item,
-              status: newStatus,
-              notes: notes.trim(),
-              completedDate: resolvedDate,
-              durationMin: dur,
-              startMin,
-            };
-          }
-          return {
-            ...item,
-            status: newStatus,
-            notes: notes.trim(),
-            completedDate: null,
-            durationMin: null,
-            startMin: null,
-          };
-        });
-
-        const blockId = `taf_run_${workoutId}`;
-        const baseBlocks = prev.routineBlocks.filter((b) => b.id !== blockId);
-        const nextBlocks = updatedBlock ? [updatedBlock, ...baseBlocks].slice(0, 60) : baseBlocks;
-
-        let nextLastDoneDate = prev.tafTrainingStatus.lastDoneDate;
-        if (isCompleted && resolvedDate === today) {
-          nextLastDoneDate = today;
-        } else if (prev.tafTrainingStatus.lastDoneDate === today) {
-          const hasOtherCompletedToday =
-            nextRuns.some(
-              (r) => (r.status === 'FEITO' || r.status === 'PARCIAL') && r.completedDate === today
-            ) || prev.strengthHistory.some((s) => s.dateIso === today);
-
-          const movedOrPastDateEdit =
-            previousRun?.completedDate === today ||
-            !previousRun?.completedDate ||
-            Boolean(resolvedDate && resolvedDate < today) ||
-            !isCompleted;
-
-          if (!hasOtherCompletedToday && movedOrPastDateEdit) {
-            const allCompletionDates = [
-              ...nextRuns
-                .filter((r) => (r.status === 'FEITO' || r.status === 'PARCIAL') && r.completedDate)
-                .map((r) => r.completedDate as string),
-              ...prev.strengthHistory
-                .filter((s) => Boolean(s.dateIso))
-                .map((s) => s.dateIso as string),
-            ]
-              .filter((d) => d <= today)
-              .sort();
-            nextLastDoneDate =
-              allCompletionDates.length > 0
-                ? allCompletionDates[allCompletionDates.length - 1]
-                : null;
-          }
-        } else if (isCompleted && resolvedDate) {
-          if (!nextLastDoneDate || (resolvedDate <= today && resolvedDate > nextLastDoneDate)) {
-            nextLastDoneDate = resolvedDate;
-          }
-        }
-
-        return {
-          ...prev,
-          runWorkouts: nextRuns,
-          tafTrainingStatus: { lastDoneDate: nextLastDoneDate },
-          routineBlocks: nextBlocks,
-        };
-      });
-      triggerAutoSync();
-    },
-    [mutateAndSave, triggerAutoSync]
+    (workoutId: string, newStatus: RunStatus, notes: string, durationMin?: number, completedDateIso?: string) =>
+      mutate((prev) =>
+        applyRunUpdate(prev, workoutId, newStatus, notes, { durationMin, completedDateIso, now: new Date() })
+      ),
+    [mutate]
   );
+
+  /** Troca um treino forte por corrida leve (dia cansado), ou desfaz a troca. */
+  const swapRunToEasy = useCallback(
+    (runId: string, easy: boolean) =>
+      mutate((prev) => ({
+        ...prev,
+        runWorkouts: refreshPlan(
+          prev.runWorkouts.map((r) =>
+            r.id === runId && r.status === 'PENDENTE'
+              ? { ...r, adaptation: easy ? 'RETORNO' : null, updatedAt: Date.now() }
+              : r
+          ),
+          prev.vdot
+        ),
+      })),
+    [mutate]
+  );
+
+  const dismissComeback = useCallback(() => mutate((prev) => cancelComeback(prev, Date.now())), [mutate]);
 
   const logVdotCheckpoint = useCallback(
-    (newVdot: number, source: 'manual' | 'teste' = 'manual', note?: string) => {
-      const clamped = Math.min(65, Math.max(30, Math.round(newVdot)));
-      const today = formatBrDate(new Date());
-      mutateAndSave((prev) => {
-        const history = Array.isArray(prev.vdotHistory) ? [...prev.vdotHistory] : [];
+    (newVdot: number, source: 'manual' | 'teste' = 'manual', note?: string, dateBr?: string) => {
+      const vdot = clampVdot(newVdot);
+      const dateStr = dateBr ?? formatBrDate(new Date());
+      mutate((prev) => {
+        const history = [...(prev.vdotHistory ?? [])];
         const last = history[history.length - 1];
-        if (last && last.dateStr === today && last.source === source && !note) {
-          history[history.length - 1] = { ...last, vdot: clamped };
-        } else {
-          history.push({
-            id: Date.now(),
-            dateStr: today,
-            vdot: clamped,
-            source,
-            note: note?.trim() || undefined,
-          });
+        const deletedVdotIds = [...prev.deletedVdotIds];
+        // Vários ajustes manuais no mesmo dia viram um ponto só.
+        if (last && last.dateStr === dateStr && last.source === source && !note) {
+          history.pop();
+          deletedVdotIds.push(last.id);
         }
-        return { ...prev, vdot: clamped, vdotHistory: history.slice(-30) };
+        history.push({ id: Date.now(), dateStr, vdot, source, note: note?.trim() || undefined });
+        return {
+          ...prev,
+          vdot,
+          vdotHistory: history.slice(-60),
+          deletedVdotIds: deletedVdotIds.slice(-200),
+          runWorkouts: refreshPlan(prev.runWorkouts, vdot),
+          settingsAt: { ...prev.settingsAt, vdot: Date.now() },
+        };
       });
     },
-    [mutateAndSave]
+    [mutate]
   );
 
-  const updateVdot = useCallback(
-    (newVdot: number) => {
-      logVdotCheckpoint(newVdot, 'manual');
-    },
-    [logVdotCheckpoint]
-  );
+  const updateVdot = useCallback((v: number) => logVdotCheckpoint(v, 'manual'), [logVdotCheckpoint]);
 
   const updateVdotFromTest = useCallback(
-    (distanceMeters: number, timeSeconds: number): number => {
-      const calc = Math.min(65, Math.max(30, Math.round(calculateVdot(distanceMeters, timeSeconds))));
+    (distanceMeters: number, timeSeconds: number, dateBr?: string): number => {
+      const calc = clampVdot(calculateVdot(distanceMeters, timeSeconds));
       const mins = Math.floor(timeSeconds / 60);
-      const secs = timeSeconds % 60;
-      logVdotCheckpoint(calc, 'teste', `${distanceMeters}m em ${mins}:${String(secs).padStart(2, '0')}`);
+      const secs = Math.round(timeSeconds % 60);
+      logVdotCheckpoint(calc, 'teste', `${distanceMeters} m em ${mins}:${String(secs).padStart(2, '0')}`, dateBr);
       return calc;
     },
     [logVdotCheckpoint]
+  );
+
+  const deleteVdotCheckpoint = useCallback(
+    (id: number) =>
+      mutate((prev) => ({
+        ...prev,
+        vdotHistory: (prev.vdotHistory ?? []).filter((v) => v.id !== id),
+        deletedVdotIds: [...prev.deletedVdotIds, id].slice(-200),
+      })),
+    [mutate]
   );
 
   const saveSimulado = useCallback(
@@ -846,521 +941,544 @@ export function useTafStore() {
       abdominal: number,
       impulsao: number,
       corrida: number,
-      shuttle: number
-    ) => {
-      const id = editingId ?? Date.now();
-      const sim = buildSimulado(
-        id,
-        data.trim() || formatBrDate(new Date()),
-        genero,
-        barra,
-        abdominal,
-        impulsao,
-        corrida,
-        shuttle
-      );
-      mutateAndSave((prev) => {
-        const exists = prev.tafHistory.some((s) => s.id === id);
-        const updated = exists
-          ? prev.tafHistory.map((s) => (s.id === id ? sim : s))
-          : [...prev.tafHistory, sim];
+      shuttle: number,
+      naoRealizadas?: string[]
+    ): number => {
+      const now = Date.now();
+      const id = editingId ?? now;
+      const scored = buildSimulado(id, data.trim() || formatBrDate(new Date()), genero, barra, abdominal, impulsao, corrida, shuttle);
+      mutate((prev) => {
+        const existing = prev.tafHistory.find((s) => s.id === id);
+        // Mantém campos que o site grava no simulado, como o XP já concedido.
+        const sim = {
+          ...existing,
+          ...scored,
+          naoRealizadas: naoRealizadas?.length ? naoRealizadas : undefined,
+          updatedAt: now,
+        };
         return {
           ...prev,
-          tafHistory: updated,
+          genero: genero === 'feminino' ? 'feminino' : 'masculino',
+          settingsAt: { ...prev.settingsAt, genero: now },
+          tafHistory: existing
+            ? prev.tafHistory.map((s) => (s.id === id ? sim : s))
+            : [...prev.tafHistory, sim],
           deletedTafIds: prev.deletedTafIds.filter((d) => d !== id),
         };
       });
-      triggerAutoSync();
+      return id;
     },
-    [mutateAndSave, triggerAutoSync]
+    [mutate]
   );
 
   const deleteSimulado = useCallback(
-    (id: number) => {
-      mutateAndSave((prev) => ({
+    (id: number) =>
+      mutate((prev) => ({
         ...prev,
         tafHistory: prev.tafHistory.filter((s) => s.id !== id),
         deletedTafIds: Array.from(new Set([...prev.deletedTafIds, id])),
-      }));
-      triggerAutoSync();
-    },
-    [mutateAndSave, triggerAutoSync]
+      })),
+    [mutate]
   );
 
   const saveStrengthTemplate = useCallback(
-    (template: WorkoutTemplate) => {
-      mutateAndSave((prev) => {
+    (template: WorkoutTemplate) =>
+      mutate((prev) => {
+        const saved = { ...template, customized: true, updatedAt: Date.now() };
         const exists = prev.strengthTemplates.some((t) => t.id === template.id);
-        const nextTemplates = exists
-          ? prev.strengthTemplates.map((t) => (t.id === template.id ? template : t))
-          : [...prev.strengthTemplates, template];
-        return { ...prev, strengthTemplates: nextTemplates };
-      });
-      triggerAutoSync();
-    },
-    [mutateAndSave, triggerAutoSync]
+        return {
+          ...prev,
+          strengthTemplates: exists
+            ? prev.strengthTemplates.map((t) => (t.id === template.id ? saved : t))
+            : [...prev.strengthTemplates, saved],
+          deletedTemplateIds: prev.deletedTemplateIds.filter((id) => id !== template.id),
+        };
+      }),
+    [mutate]
   );
 
   const deleteStrengthTemplate = useCallback(
-    (templateId: string) => {
-      mutateAndSave((prev) => {
-        if (prev.strengthTemplates.length <= 1) return prev;
+    (templateId: string) =>
+      mutate((prev) =>
+        prev.strengthTemplates.length <= 1
+          ? prev
+          : {
+              ...prev,
+              strengthTemplates: prev.strengthTemplates.filter((t) => t.id !== templateId),
+              deletedTemplateIds: Array.from(new Set([...prev.deletedTemplateIds, templateId])),
+            }
+      ),
+    [mutate]
+  );
+
+  /** Volta as fichas padrão ao original e mantém as que o usuário criou. */
+  const resetStrengthTemplates = useCallback(
+    () =>
+      mutate((prev) => {
+        const now = Date.now();
+        const defaults = defaultPrfTemplates().map((t) => ({ ...t, updatedAt: now }));
+        const defaultIds = new Set(defaults.map((t) => t.id));
         return {
           ...prev,
-          strengthTemplates: prev.strengthTemplates.filter((t) => t.id !== templateId),
+          strengthTemplates: [...defaults, ...prev.strengthTemplates.filter((t) => !defaultIds.has(t.id))],
+          deletedTemplateIds: prev.deletedTemplateIds.filter((id) => !defaultIds.has(id)),
         };
-      });
-      triggerAutoSync();
-    },
-    [mutateAndSave, triggerAutoSync]
+      }),
+    [mutate]
   );
 
-  const resetStrengthTemplates = useCallback(() => {
-    mutateAndSave((prev) => ({
-      ...prev,
-      strengthTemplates: defaultPrfTemplates(),
-    }));
-    triggerAutoSync();
-  }, [mutateAndSave, triggerAutoSync]);
-
-  const importAppStateBackup = useCallback(
-    (rawJson: string): { ok: boolean; message: string } => {
-      try {
-        const parsed = JSON.parse(rawJson) as { state?: Partial<TafAppState> } & Partial<TafAppState>;
-        const candidate = parsed.state && typeof parsed.state === 'object' ? parsed.state : parsed;
-        if (
-          !candidate ||
-          (!Array.isArray(candidate.runWorkouts) &&
-            !Array.isArray(candidate.tafHistory) &&
-            !Array.isArray(candidate.strengthTemplates))
-        ) {
-          return { ok: false, message: 'Arquivo JSON inválido para o QG da PRF.' };
-        }
-        const base = defaultState();
-        mutateAndSave(() => ({
-          ...base,
-          ...candidate,
-          runWorkouts:
-            Array.isArray(candidate.runWorkouts) && candidate.runWorkouts.length > 0
-              ? candidate.runWorkouts
-              : base.runWorkouts,
-          strengthTemplates:
-            Array.isArray(candidate.strengthTemplates) && candidate.strengthTemplates.length > 0
-              ? candidate.strengthTemplates
-              : base.strengthTemplates,
-          strengthHistory: Array.isArray(candidate.strengthHistory)
-            ? candidate.strengthHistory
-            : [],
-          tafHistory: Array.isArray(candidate.tafHistory) ? candidate.tafHistory : [],
-          vdotHistory: Array.isArray(candidate.vdotHistory) ? candidate.vdotHistory : [],
-          routineBlocks: Array.isArray(candidate.routineBlocks) ? candidate.routineBlocks : [],
-          deletedTafIds: Array.isArray(candidate.deletedTafIds) ? candidate.deletedTafIds : [],
-        }));
-        triggerAutoSync();
-        return { ok: true, message: 'Backup restaurado com sucesso!' };
-      } catch {
-        return { ok: false, message: 'Não foi possível ler o JSON. Verifique o arquivo.' };
-      }
-    },
-    [mutateAndSave, triggerAutoSync]
-  );
-
-  const startStrengthWorkout = useCallback((template: WorkoutTemplate) => {
-    const history = stateRef.current.strengthHistory;
-    const exercises: ActiveExerciseDraft[] = template.exercises.map((ex) => {
-      const lastLog = history
-        .flatMap((s) => s.exercises)
-        .find((l) => l.exerciseId === ex.id);
-      const sets: ActiveSetDraft[] = Array.from({ length: ex.sets }, (_, i) => {
-        const setNum = i + 1;
-        const prevSet = lastLog?.sets[i] ?? lastLog?.sets[lastLog.sets.length - 1];
-        let prevLabel = '—';
-        if (prevSet) {
-          if (ex.isTimed) prevLabel = `${prevSet.repsOrSeconds}s`;
-          else if (prevSet.weightKg > 0) prevLabel = `${formatWeight(prevSet.weightKg)}kg × ${prevSet.repsOrSeconds}`;
-          else prevLabel = `${prevSet.repsOrSeconds} reps`;
-        }
+  const deleteStrengthSession = useCallback(
+    (sessionId: number) =>
+      mutate((prev) => {
+        const removed = prev.strengthHistory.find((s) => s.id === sessionId);
+        const strengthHistory = prev.strengthHistory.filter((s) => s.id !== sessionId);
+        const lastDone = prev.tafTrainingStatus.lastDoneDate;
         return {
-          setNumber: setNum,
-          weightKgText: prevSet && prevSet.weightKg > 0 ? formatWeight(prevSet.weightKg) : '',
-          repsText: prevSet && prevSet.repsOrSeconds > 0 ? String(prevSet.repsOrSeconds) : '',
-          previousSummary: prevLabel,
-          completed: false,
+          ...prev,
+          strengthHistory,
+          deletedStrengthIds: Array.from(new Set([...prev.deletedStrengthIds, sessionId])),
+          routineBlocks: prev.routineBlocks.filter((b) => b.id !== `taf_str_${sessionId}`),
+          tafTrainingStatus: {
+            lastDoneDate:
+              removed?.dateIso && removed.dateIso === lastDone
+                ? latestRecordedDate(prev.runWorkouts, strengthHistory, formatLocalIsoDate(new Date()))
+                : lastDone,
+          },
         };
-      });
-      return {
-        exerciseId: ex.id,
-        exerciseName: ex.name,
-        isTimed: ex.isTimed,
-        restSeconds: ex.restSeconds,
-        cue: ex.cue,
-        progressionTip: strengthProgressionTip(ex.isTimed, lastLog?.sets),
-        sets,
-      };
-    });
+      }),
+    [mutate]
+  );
 
-    setActiveWorkout({
-      template,
-      elapsedSeconds: 0,
-      exercises,
-      restRemainingSeconds: 0,
-      restTotalSeconds: 0,
-      isRestRunning: false,
-    });
-  }, []);
-
-  const updateActiveSetInputs = useCallback(
-    (exerciseId: string, setNumber: number, weightKgText: string, repsText: string) => {
-      setActiveWorkout((prev) =>
-        prev
-          ? {
-              ...prev,
-              exercises: prev.exercises.map((ex) =>
-                ex.exerciseId !== exerciseId
-                  ? ex
-                  : {
-                      ...ex,
-                      sets: ex.sets.map((s) =>
-                        s.setNumber === setNumber ? { ...s, weightKgText, repsText } : s
-                      ),
-                    }
-              ),
-            }
-          : null
-      );
-    },
+  const previewBackup = useCallback(
+    (rawJson: string): BackupPreview => readBackup(rawJson, stateRef.current, Date.now()),
     []
   );
 
-  const toggleActiveSetCompleted = useCallback((exerciseId: string, setNumber: number) => {
-    setActiveWorkout((prev) => {
-      if (!prev) return null;
-      let triggeredRest: number | null = null;
-      const exercises = prev.exercises.map((ex) => {
-        if (ex.exerciseId !== exerciseId) return ex;
+  const applyBackup = useCallback(
+    (preview: BackupPreview) => {
+      if (!preview.next) return;
+      writeKey(PRE_IMPORT_KEY, JSON.stringify({ state: stateRef.current }));
+      const next = preview.next;
+      mutate(() => next);
+    },
+    [mutate]
+  );
+
+  // Treino de força ao vivo --------------------------------------------------
+
+  const startStrengthWorkout = useCallback(
+    (template: WorkoutTemplate) => {
+      unlockAudio();
+      void askNotificationPermission();
+      const st = stateRef.current;
+      const now = new Date();
+      const today = formatLocalIsoDate(now);
+      const adapted = adaptTemplate(template, {
+        genero: st.genero,
+        tafHistory: st.tafHistory,
+        strengthHistory: st.strengthHistory,
+        readiness: st.todayReadinessDate === today ? st.todayReadiness : 'NORMAL',
+        date: now,
+      });
+      const exercises: ActiveExerciseDraft[] = adapted.exercises.map((ex) => {
+        const logs = exerciseLogs(st.strengthHistory, ex.id);
+        const lastSets = logs[0]?.sets ?? [];
+        const timeLike = ex.isTimed || isLowerBetter(ex);
         return {
-          ...ex,
-          sets: ex.sets.map((s) => {
-            if (s.setNumber !== setNumber) return s;
-            const nextDone = !s.completed;
-            if (nextDone) triggeredRest = ex.restSeconds;
-            return { ...s, completed: nextDone };
+          exerciseId: ex.id,
+          exerciseName: ex.name,
+          isTimed: ex.isTimed,
+          lowerIsBetter: isLowerBetter(ex) || undefined,
+          target: ex.targetRepsOrTime,
+          restSeconds: ex.restSeconds,
+          cue: ex.cue,
+          progressionTip: strengthProgressionTip(ex, logs),
+          sets: Array.from({ length: ex.sets }, (_, i): ActiveSetDraft => {
+            const prevSet = lastSets[i] ?? lastSets[lastSets.length - 1];
+            const value = prevSet ? String(prevSet.repsOrSeconds).replace('.', ',') : '';
+            return {
+              setNumber: i + 1,
+              weightKgText: prevSet && prevSet.weightKg > 0 ? formatWeight(prevSet.weightKg) : '',
+              repsText: prevSet && prevSet.repsOrSeconds > 0 ? value : '',
+              previousSummary: !prevSet
+                ? '—'
+                : timeLike
+                  ? `${value}s`
+                  : prevSet.weightKg > 0
+                    ? `${formatWeight(prevSet.weightKg)} kg × ${value}`
+                    : `${value} reps`,
+              completed: false,
+            };
           }),
         };
       });
-      if (triggeredRest !== null) {
-        return {
-          ...prev,
-          exercises,
-          restRemainingSeconds: triggeredRest,
-          restTotalSeconds: triggeredRest,
-          isRestRunning: true,
-        };
+      setActiveWorkout({
+        template: adapted,
+        startedAt: now.getTime(),
+        elapsedSeconds: 0,
+        exercises,
+        restEndsAt: null,
+        restRemainingSeconds: 0,
+        restTotalSeconds: 0,
+        isRestRunning: false,
+      });
+      setLiveScreen('workout');
+    },
+    [setActiveWorkout]
+  );
+
+  const patchExercise = useCallback(
+    (exerciseId: string, patch: (sets: ActiveSetDraft[]) => ActiveSetDraft[]) => {
+      const w = workoutRef.current;
+      if (!w) return;
+      setActiveWorkout({
+        ...w,
+        exercises: w.exercises.map((ex) => (ex.exerciseId === exerciseId ? { ...ex, sets: patch(ex.sets) } : ex)),
+      });
+    },
+    [setActiveWorkout]
+  );
+
+  const updateActiveSetInputs = useCallback(
+    (exerciseId: string, setNumber: number, weightKgText: string, repsText: string) =>
+      patchExercise(exerciseId, (sets) =>
+        sets.map((s) => (s.setNumber === setNumber ? { ...s, weightKgText, repsText } : s))
+      ),
+    [patchExercise]
+  );
+
+  const setRest = useCallback(
+    (seconds: number, total: number) => {
+      const w = workoutRef.current;
+      if (!w) return;
+      setActiveWorkout({
+        ...w,
+        restEndsAt: seconds > 0 ? Date.now() + seconds * 1000 : null,
+        restRemainingSeconds: Math.max(0, seconds),
+        restTotalSeconds: total,
+        isRestRunning: seconds > 0,
+      });
+    },
+    [setActiveWorkout]
+  );
+
+  /** Devolve um aviso se a série não puder ser concluída. */
+  const toggleActiveSetCompleted = useCallback(
+    (exerciseId: string, setNumber: number): string | null => {
+      unlockAudio();
+      const ex = workoutRef.current?.exercises.find((e) => e.exerciseId === exerciseId);
+      const set = ex?.sets.find((s) => s.setNumber === setNumber);
+      if (!ex || !set) return null;
+      if (!set.completed && parseNumber(set.repsText) === 0) {
+        return ex.isTimed || ex.lowerIsBetter
+          ? 'Digite os segundos da série antes de concluir.'
+          : 'Digite as repetições da série antes de concluir.';
       }
-      return { ...prev, exercises };
-    });
-  }, []);
+      patchExercise(exerciseId, (sets) =>
+        sets.map((s) => (s.setNumber === setNumber ? { ...s, completed: !s.completed } : s))
+      );
+      if (!set.completed && ex.restSeconds > 0) setRest(ex.restSeconds, ex.restSeconds);
+      return null;
+    },
+    [patchExercise, setRest]
+  );
 
-  const addActiveSet = useCallback((exerciseId: string) => {
-    setActiveWorkout((prev) =>
-      prev
-        ? {
-            ...prev,
-            exercises: prev.exercises.map((ex) => {
-              if (ex.exerciseId !== exerciseId) return ex;
-              const last = ex.sets[ex.sets.length - 1];
-              const nextNum = (last?.setNumber ?? 0) + 1;
-              return {
-                ...ex,
-                sets: [
-                  ...ex.sets,
-                  {
-                    setNumber: nextNum,
-                    weightKgText: last?.weightKgText ?? '',
-                    repsText: last?.repsText ?? '',
-                    previousSummary: last?.previousSummary ?? '—',
-                    completed: false,
-                  },
-                ],
-              };
-            }),
-          }
-        : null
-    );
-  }, []);
+  const addActiveSet = useCallback(
+    (exerciseId: string) =>
+      patchExercise(exerciseId, (sets) => {
+        const last = sets[sets.length - 1];
+        return [
+          ...sets,
+          {
+            setNumber: (last?.setNumber ?? 0) + 1,
+            weightKgText: last?.weightKgText ?? '',
+            repsText: last?.repsText ?? '',
+            previousSummary: last?.previousSummary ?? '—',
+            completed: false,
+          },
+        ];
+      }),
+    [patchExercise]
+  );
 
-  const adjustRestTimer = useCallback((deltaSeconds: number) => {
-    setActiveWorkout((prev) => {
-      if (!prev) return null;
-      const next = Math.max(0, prev.restRemainingSeconds + deltaSeconds);
-      return {
-        ...prev,
-        restRemainingSeconds: next,
-        restTotalSeconds: Math.max(prev.restTotalSeconds, next),
-        isRestRunning: next > 0,
-      };
-    });
-  }, []);
+  const adjustRestTimer = useCallback(
+    (deltaSeconds: number) => {
+      const w = workoutRef.current;
+      if (!w) return;
+      const next = Math.max(0, w.restRemainingSeconds + deltaSeconds);
+      setRest(next, Math.max(w.restTotalSeconds, next));
+    },
+    [setRest]
+  );
 
-  const skipRestTimer = useCallback(() => {
-    setActiveWorkout((prev) =>
-      prev ? { ...prev, restRemainingSeconds: 0, isRestRunning: false } : null
-    );
-  }, []);
+  const skipRestTimer = useCallback(() => setRest(0, 0), [setRest]);
 
   const discardActiveWorkout = useCallback(() => {
     setActiveWorkout(null);
-  }, []);
+    setLiveScreen(null);
+  }, [setActiveWorkout]);
 
-  const finishActiveWorkout = useCallback(() => {
-    setActiveWorkout((active) => {
-      if (!active) return null;
-      const logs: ExerciseLog[] = active.exercises
-        .map((ex) => {
-          const completedSets = ex.sets
-            .filter((s) => s.completed)
-            .map((s) => ({
-              setNumber: s.setNumber,
-              weightKg: Number(s.weightKgText.replace(',', '.')) || 0,
-              repsOrSeconds: parseInt(s.repsText, 10) || 0,
-              completed: true,
-            }));
-          if (!completedSets.length) return null;
-          return {
-            exerciseId: ex.exerciseId,
-            exerciseName: ex.exerciseName,
-            isTimed: ex.isTimed,
-            restSeconds: ex.restSeconds,
-            cue: ex.cue,
-            sets: completedSets,
-          };
-        })
-        .filter((x): x is ExerciseLog => x !== null);
+  /** Salva a sessão. Sem nenhuma série concluída, não salva e devolve false. */
+  const finishActiveWorkout = useCallback((): boolean => {
+    const active = workoutRef.current;
+    if (!active) return false;
+    const logs: ExerciseLog[] = active.exercises
+      .map((ex) => ({
+        exerciseId: ex.exerciseId,
+        exerciseName: ex.exerciseName,
+        isTimed: ex.isTimed || Boolean(ex.lowerIsBetter),
+        lowerIsBetter: ex.lowerIsBetter,
+        restSeconds: ex.restSeconds,
+        cue: ex.cue,
+        sets: ex.sets
+          .filter((s) => s.completed)
+          .map((s) => ({
+            setNumber: s.setNumber,
+            weightKg: parseNumber(s.weightKgText),
+            repsOrSeconds: parseNumber(s.repsText),
+            completed: true,
+          })),
+      }))
+      .filter((ex) => ex.sets.length > 0);
+    if (!logs.length) return false;
 
-      const totalVolumeKg = logs.reduce(
-        (acc, ex) => acc + ex.sets.reduce((sAcc, s) => sAcc + s.weightKg * s.repsOrSeconds, 0),
-        0
-      );
+    const now = new Date();
+    const today = formatLocalIsoDate(now);
+    const volume = sessionVolumeKg(logs);
+    const reps = sessionTotalReps(logs);
+    const minutes = Math.max(1, Math.round(active.elapsedSeconds / 60));
+    const blockMinutes = Math.max(15, minutes);
+    const startMin = Math.max(0, Math.min(1440 - blockMinutes, now.getHours() * 60 + now.getMinutes() - minutes));
+    const id = now.getTime();
+    const session: StrengthSession = {
+      id,
+      templateId: active.template.id,
+      title: active.template.title,
+      category: active.template.category,
+      dateStr: formatBrDate(now),
+      durationSeconds: active.elapsedSeconds,
+      totalVolumeKg: volume,
+      exercises: logs,
+      dateIso: today,
+      startedAtMin: startMin,
+      plannedSets: active.exercises.reduce((acc, ex) => acc + ex.sets.length, 0),
+      updatedAt: id,
+    };
+    const block: RoutineTrainingBlock = {
+      id: `taf_str_${id}`,
+      dayKey: weekdayKey(now),
+      dateIso: today,
+      label: active.template.title,
+      startMin,
+      endMin: startMin + blockMinutes,
+      durationMin: minutes,
+      note: `${minutes} min · ${volume > 0 ? `${Math.round(volume)} kg` : `${reps} repetições`} · App TAF`,
+      category: 'training',
+      source: 'taf_app',
+      isPlanned: false,
+    };
+    mutate((prev) => ({
+      ...prev,
+      strengthHistory: [session, ...prev.strengthHistory],
+      tafTrainingStatus: { lastDoneDate: today },
+      routineBlocks: [block, ...prev.routineBlocks].slice(0, 60),
+    }));
+    discardActiveWorkout();
+    return true;
+  }, [discardActiveWorkout, mutate]);
 
-      const now = new Date();
-      const today = formatLocalIsoDate(now);
-      const actualDurationMin = Math.max(1, Math.round((active.elapsedSeconds + 30) / 60));
-      const blockDurationMin = Math.max(15, actualDurationMin);
-      const endMin = Math.min(1440, Math.max(blockDurationMin, now.getHours() * 60 + now.getMinutes()));
-      const startMin = Math.max(0, endMin - blockDurationMin);
-      const sessionId = Date.now();
+  // Corrida guiada -----------------------------------------------------------
 
-      const session: StrengthSession = {
-        id: sessionId,
-        templateId: active.template.id,
-        title: active.template.title,
-        category: active.template.category,
-        dateStr: formatBrDate(now),
-        durationSeconds: active.elapsedSeconds,
-        totalVolumeKg,
-        exercises: logs,
-        dateIso: today,
-        startedAtMin: startMin,
-      };
-
-      const block: RoutineTrainingBlock = {
-        id: `taf_str_${sessionId}`,
-        dayKey: weekdayKey(now),
-        dateIso: today,
-        label: active.template.title,
-        startMin,
-        endMin: Math.min(1440, startMin + blockDurationMin),
-        durationMin: actualDurationMin,
-        note: `${actualDurationMin} min · ${Math.round(totalVolumeKg)} kg · App TAF`,
-        category: 'training',
-        source: 'taf_app',
-        isPlanned: false,
-      };
-
-      mutateAndSave((prev) => ({
-        ...prev,
-        strengthHistory: [session, ...prev.strengthHistory],
-        tafTrainingStatus: { lastDoneDate: today },
-        routineBlocks: [block, ...prev.routineBlocks].slice(0, 60),
-      }));
-      triggerAutoSync();
-      return null;
-    });
-  }, [mutateAndSave, triggerAutoSync]);
-
-  const startGuidedRun = useCallback((workout: RunWorkout) => {
-    const paces = pacesForVdot(stateRef.current.vdot);
-    const steps = parseRunWorkoutSteps(workout, paces);
-    const first = steps[0];
-    if (!first) return;
-    setActiveGuidedRun({
-      workout,
-      steps,
-      currentStepIndex: 0,
-      stepRemainingSeconds: first.durationSeconds,
-      totalElapsedSeconds: 0,
-      isRunning: true,
-      voiceEnabled: true,
-      completedStepCount: 0,
-    });
-    speakPtBr(`Iniciando ${workout.code}. ${first.title}. ${first.targetLabel}`);
-  }, []);
+  const startGuidedRun = useCallback(
+    (workout: RunWorkout) => {
+      unlockAudio();
+      void askNotificationPermission();
+      const steps = parseRunWorkoutSteps(workout, pacesForVdot(stateRef.current.vdot));
+      if (!steps.length) return;
+      setActiveGuidedRun(createGuidedRun(workout, steps, Date.now()));
+      setLiveScreen('guided');
+      speakPtBr(`Iniciando ${workout.code}. ${steps[0].title}. ${steps[0].targetLabel}`);
+    },
+    [setActiveGuidedRun]
+  );
 
   const toggleGuidedRunPlaying = useCallback(() => {
-    setActiveGuidedRun((prev) => (prev ? { ...prev, isRunning: !prev.isRunning } : null));
-  }, []);
+    unlockAudio();
+    const g = guidedRef.current;
+    if (!g) return;
+    setActiveGuidedRun(g.isRunning ? pauseGuidedRun(g, Date.now()) : resumeGuidedRun(g, Date.now()));
+  }, [setActiveGuidedRun]);
 
-  const nextGuidedStep = useCallback(() => {
-    setActiveGuidedRun((prev) => {
-      if (!prev) return null;
-      const nextIdx = prev.currentStepIndex + 1;
-      if (nextIdx >= prev.steps.length) return prev;
-      const nextStep = prev.steps[nextIdx];
-      if (prev.voiceEnabled) speakPtBr(`${nextStep.title}. ${nextStep.targetLabel}`);
-      return {
-        ...prev,
-        currentStepIndex: nextIdx,
-        stepRemainingSeconds: nextStep.durationSeconds,
-        completedStepCount: Math.max(prev.completedStepCount, nextIdx),
-      };
-    });
-  }, []);
-
-  const previousGuidedStep = useCallback(() => {
-    setActiveGuidedRun((prev) => {
-      if (!prev) return null;
-      const prevIdx = Math.max(0, prev.currentStepIndex - 1);
-      const prevStep = prev.steps[prevIdx];
-      return {
-        ...prev,
-        currentStepIndex: prevIdx,
-        stepRemainingSeconds: prevStep.durationSeconds,
-      };
-    });
-  }, []);
+  const jumpGuidedStep = useCallback(
+    (delta: 1 | -1) => {
+      const g = guidedRef.current;
+      if (!g) return;
+      const next = moveGuidedStep(g, delta, Date.now());
+      if (next === g) return;
+      setActiveGuidedRun(next);
+      const step = next.steps[next.currentStepIndex];
+      if (next.voiceEnabled) speakPtBr(`${step.title}. ${step.targetLabel}`);
+    },
+    [setActiveGuidedRun]
+  );
+  const nextGuidedStep = useCallback(() => jumpGuidedStep(1), [jumpGuidedStep]);
+  const previousGuidedStep = useCallback(() => jumpGuidedStep(-1), [jumpGuidedStep]);
 
   const toggleGuidedVoice = useCallback(() => {
-    setActiveGuidedRun((prev) => (prev ? { ...prev, voiceEnabled: !prev.voiceEnabled } : null));
-  }, []);
+    const g = guidedRef.current;
+    if (!g) return;
+    if (g.voiceEnabled) stopSpeaking();
+    setActiveGuidedRun({ ...g, voiceEnabled: !g.voiceEnabled });
+  }, [setActiveGuidedRun]);
 
   const discardGuidedRun = useCallback(() => {
     stopSpeaking();
     setActiveGuidedRun(null);
-  }, []);
+    setLiveScreen(null);
+  }, [setActiveGuidedRun]);
 
   const finishGuidedRun = useCallback(
     (asPartial: boolean) => {
-      stopSpeaking();
-      const guided = activeGuidedRun;
-      if (!guided) return;
-      const mins = Math.max(1, Math.round((guided.totalElapsedSeconds + 30) / 60));
-      const doneSteps = Math.min(
-        guided.steps.length,
-        Math.max(guided.completedStepCount, guided.currentStepIndex + 1)
-      );
-      const summary = `Treino guiado: ${doneSteps}/${guided.steps.length} blocos em ${mins} min (${formatBrDate(new Date())})`;
-      const mergedNote =
-        !guided.workout.notes.trim() || guided.workout.notes === '---'
-          ? summary
-          : `${guided.workout.notes} | ${summary}`;
-      updateRunWorkout(
-        guided.workout.id,
-        asPartial ? 'PARCIAL' : 'FEITO',
-        mergedNote,
-        mins,
-        formatLocalIsoDate(new Date())
-      );
-      setActiveGuidedRun(null);
+      const g = guidedRef.current;
+      if (!g) return;
+      const now = new Date();
+      const mins = Math.max(1, Math.round(g.totalElapsedSeconds / 60));
+      const summary = `Treino guiado: ${g.completedSteps.length}/${g.steps.length} blocos em ${mins} min (${formatBrDate(now)})`;
+      mutate((prev) => {
+        const run = prev.runWorkouts.find((r) => r.id === g.workout.id);
+        if (!run) return prev;
+        const notes = run.notes.trim() ? `${run.notes} | ${summary}` : summary;
+        // Repetir um treino já feito não apaga a data e a duração do registro original.
+        if (run.status === 'FEITO') {
+          return {
+            ...prev,
+            runWorkouts: prev.runWorkouts.map((r) =>
+              r.id === run.id ? { ...r, notes, updatedAt: now.getTime() } : r
+            ),
+            tafTrainingStatus: { lastDoneDate: formatLocalIsoDate(now) },
+          };
+        }
+        return applyRunUpdate(prev, run.id, asPartial ? 'PARCIAL' : 'FEITO', notes, {
+          durationMin: mins,
+          completedDateIso: formatLocalIsoDate(now),
+          now,
+        });
+      });
+      discardGuidedRun();
     },
-    [activeGuidedRun, updateRunWorkout]
+    [discardGuidedRun, mutate]
   );
+
+  // Conta --------------------------------------------------------------------
 
   const signInAndSync = useCallback(
     async (email: string, password: string) => {
       const supabaseUrl = ENV_SUPABASE_URL || authRef.current.supabaseUrl;
       const anonKey = ENV_SUPABASE_ANON_KEY || authRef.current.supabaseAnonKey;
       if (!supabaseUrl || !anonKey) {
-        setSyncState({
-          isSyncing: false,
-          message: 'Conexão com o Supabase ainda não configurada no ambiente do aplicativo.',
-          isError: true,
-        });
+        setSyncState({ isSyncing: false, message: 'Este aplicativo foi gerado sem a conexão com a nuvem.', isError: true });
         return;
       }
       setSyncState({ isSyncing: true, message: 'Conectando ao QG da PRF...', isError: false });
       try {
-        const normalized = normalizeSupabaseUrl(supabaseUrl);
-        const session = await signInSupabase(normalized, anonKey, email, password);
-        const cfg: SupabaseConfig = {
-          supabaseUrl: normalized,
+        const url = normalizeSupabaseUrl(supabaseUrl);
+        const session = await signInSupabase(url, anonKey, email, password);
+        const owner = session.email.toLowerCase();
+        const current = stateRef.current;
+        if (current.ownerEmail && current.ownerEmail !== owner) {
+          // Outra conta: guarda os dados da anterior e abre só os desta.
+          writeKey(accountKey(current.ownerEmail), JSON.stringify(current));
+          const saved = readKey(accountKey(owner));
+          commitState({ ...(saved ? parseSavedState(saved) : defaultState()), ownerEmail: owner });
+          discardActiveWorkout();
+          discardGuidedRun();
+        } else if (!current.ownerEmail) {
+          commitState({ ...current, ownerEmail: owner });
+        }
+        saveAuth({
+          supabaseUrl: url,
           supabaseAnonKey: anonKey.trim(),
           userEmail: session.email,
           accessToken: session.accessToken,
           refreshToken: session.refreshToken,
-        };
-        saveAuth(cfg);
-        await performSync(cfg, false);
+        });
+        await performSync(false);
       } catch (err) {
         setSyncState({
           isSyncing: false,
-          message: err instanceof Error ? err.message : 'Falha ao entrar no Supabase.',
+          message: err instanceof Error ? err.message : 'Não foi possível entrar na conta.',
           isError: true,
         });
       }
     },
-    [performSync, saveAuth]
+    [commitState, discardActiveWorkout, discardGuidedRun, performSync, saveAuth]
   );
 
   const syncNow = useCallback(() => {
-    const cfg = authRef.current;
-    if (!cfg.supabaseUrl || !cfg.supabaseAnonKey || !cfg.accessToken) {
-      setSyncState({
-        isSyncing: false,
-        message: 'Configure e entre na sua conta para sincronizar com o QG.',
-        isError: true,
-      });
+    if (!authRef.current.accessToken) {
+      setSyncState({ isSyncing: false, message: 'Entre na sua conta para sincronizar com o QG.', isError: true });
       return;
     }
-    void performSync(cfg, false);
+    void performSync(false);
   }, [performSync]);
 
   const signOutSupabase = useCallback(() => {
-    saveAuth({
-      ...authRef.current,
-      accessToken: '',
-      refreshToken: '',
-    });
-    setSyncState({ isSyncing: false, message: 'Sessão encerrada neste aparelho.', isError: false });
+    const auth = authRef.current;
+    if (auth.accessToken) {
+      void signOutSupabaseSession(auth.supabaseUrl, auth.supabaseAnonKey, auth.accessToken);
+    }
+    saveAuth({ ...auth, accessToken: '', refreshToken: '' });
+    setSyncState({ isSyncing: false, message: 'Você saiu. Os treinos continuam salvos neste aparelho.', isError: false });
   }, [saveAuth]);
+
+  const isLoggedIn = Boolean(authConfig.supabaseUrl && authConfig.supabaseAnonKey && authConfig.accessToken);
 
   return {
     state,
     authConfig,
-    isLoggedIn: Boolean(authConfig.supabaseUrl && authConfig.supabaseAnonKey && authConfig.accessToken),
+    isLoggedIn,
+    /** Já teve conta conectada, mas a sessão caiu e há dados por enviar. */
+    needsLogin: !isLoggedIn && Boolean(state.ownerEmail) && state.pendingSync,
     syncState,
+    storageError,
     activeWorkout,
     activeGuidedRun,
+    liveScreen,
+    setLiveScreen,
     todayIso,
-    todayBr,
+    todayBr: formatBrDate(today),
     todayDayKey,
     isDoneToday,
+    isTodayRunHard: Boolean(todayLinkedRun && isHardRun(todayLinkedRun.prescription)),
     effectiveTodayReadiness,
     weeklyPlan,
+    examPlan,
+    comeback,
+    daysSinceRunTest,
+    latestSimulado: sortSimulados(state.tafHistory).at(-1) ?? null,
     nextPendingRun,
+    previewTemplate,
     setTodayReadiness,
     setWeeklySplitPreset,
     setPreferredTrainingStartMin,
+    setExamDate,
+    setGenero,
     toggleTodayTafDone,
     updateRunWorkout,
+    swapRunToEasy,
+    dismissComeback,
     updateVdot,
     updateVdotFromTest,
     logVdotCheckpoint,
+    deleteVdotCheckpoint,
     saveSimulado,
     deleteSimulado,
     saveStrengthTemplate,
     deleteStrengthTemplate,
     resetStrengthTemplates,
-    importAppStateBackup,
+    deleteStrengthSession,
+    previewBackup,
+    applyBackup,
     startStrengthWorkout,
     updateActiveSetInputs,
     toggleActiveSetCompleted,
@@ -1381,3 +1499,5 @@ export function useTafStore() {
     signOutSupabase,
   };
 }
+
+export type TafStore = ReturnType<typeof useTafStore>;

@@ -92,6 +92,15 @@
   padding-bottom: env(safe-area-inset-bottom, 0px);
 }
 
+/* Folhas e barras fixas: respiro próprio ou a área do sistema, o que for maior. */
+.sheet-bottom {
+  padding-bottom: max(1.25rem, env(safe-area-inset-bottom, 0px));
+}
+
+.bar-bottom {
+  padding-bottom: max(0.75rem, env(safe-area-inset-bottom, 0px));
+}
+
 .text-balance {
   text-wrap: balance;
 }

@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useState } from 'react';
+import { LocalNotifications } from '@capacitor/local-notifications';
+import type { PlannedDaySlot } from '../domain/types';
 import { formatLocalIsoDate } from '../domain/weeklyPlannerEngine';
+import { isNative } from './native';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -9,55 +12,52 @@ interface BeforeInstallPromptEvent extends Event {
 const REMINDER_ENABLED_KEY = 'qg_prf_taf_reminder_enabled_v1';
 const REMINDER_LAST_FIRED_KEY = 'qg_prf_taf_reminder_last_date_v1';
 
+// O navegador dispara este evento uma vez só, antes de qualquer tela abrir.
+let installPrompt: BeforeInstallPromptEvent | null = null;
+let installed = false;
+const listeners = new Set<() => void>();
+const notify = () => listeners.forEach((fn) => fn());
+if (typeof window !== 'undefined') {
+  window.addEventListener('beforeinstallprompt', (e) => {
+    e.preventDefault();
+    installPrompt = e as BeforeInstallPromptEvent;
+    notify();
+  });
+  window.addEventListener('appinstalled', () => {
+    installed = true;
+    installPrompt = null;
+    notify();
+  });
+}
+
 export function usePWAInstall() {
-  const [deferredPrompt, setDeferredPrompt] = useState<BeforeInstallPromptEvent | null>(null);
-  const [isInstalled, setIsInstalled] = useState(false);
-  const [isIOS, setIsIOS] = useState(false);
-
+  const [, refresh] = useState(0);
   useEffect(() => {
-    const isStandalone =
-      window.matchMedia('(display-mode: standalone)').matches ||
-      (window.navigator as unknown as { standalone?: boolean }).standalone === true;
-    setIsInstalled(isStandalone);
-
-    const userAgent = window.navigator.userAgent.toLowerCase();
-    setIsIOS(/iphone|ipad|ipod/.test(userAgent));
-
-    const handleBeforeInstallPrompt = (e: Event) => {
-      e.preventDefault();
-      setDeferredPrompt(e as BeforeInstallPromptEvent);
-    };
-
-    const handleAppInstalled = () => {
-      setIsInstalled(true);
-      setDeferredPrompt(null);
-    };
-
-    window.addEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
-    window.addEventListener('appinstalled', handleAppInstalled);
-
+    const fn = () => refresh((n) => n + 1);
+    listeners.add(fn);
     return () => {
-      window.removeEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
-      window.removeEventListener('appinstalled', handleAppInstalled);
+      listeners.delete(fn);
     };
   }, []);
 
+  const isStandalone =
+    window.matchMedia('(display-mode: standalone)').matches ||
+    (navigator as unknown as { standalone?: boolean }).standalone === true;
+
   const install = useCallback(async () => {
-    if (!deferredPrompt) return false;
-    await deferredPrompt.prompt();
-    const { outcome } = await deferredPrompt.userChoice;
-    if (outcome === 'accepted') {
-      setIsInstalled(true);
-      setDeferredPrompt(null);
-      return true;
-    }
-    return false;
-  }, [deferredPrompt]);
+    if (!installPrompt) return false;
+    await installPrompt.prompt();
+    const { outcome } = await installPrompt.userChoice;
+    installPrompt = null;
+    installed = installed || outcome === 'accepted';
+    notify();
+    return outcome === 'accepted';
+  }, []);
 
   return {
-    isInstallable: Boolean(deferredPrompt),
-    isInstalled,
-    isIOS,
+    isInstallable: Boolean(installPrompt),
+    isInstalled: isNative || installed || isStandalone,
+    isIOS: /iphone|ipad|ipod/i.test(navigator.userAgent),
     install,
   };
 }
@@ -83,134 +83,150 @@ export function useOnlineStatus() {
   return isOnline;
 }
 
+const REMINDER_TITLE = 'QG da PRF • Hora do treino';
+const REMINDER_BASE_ID = 8000;
+const REMINDER_DAYS = 14;
+
+function readFlag(): boolean {
+  try {
+    return localStorage.getItem(REMINDER_ENABLED_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+/** Notificação da versão web. No Android só funciona através do service worker. */
+async function showWebNotification(body: string): Promise<boolean> {
+  if (!('Notification' in window) || Notification.permission !== 'granted') return false;
+  const options = { body, icon: '/pwa-192x192.png', tag: 'qg-prf-taf-reminder' };
+  try {
+    const registration = await navigator.serviceWorker?.getRegistration();
+    if (registration) await registration.showNotification(REMINDER_TITLE, options);
+    else new Notification(REMINDER_TITLE, options);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Lembrete no horário de treino. No APK as próximas duas semanas ficam agendadas no
+ * sistema e avisam com o app fechado; na web o aviso só sai com a página aberta.
+ */
 export function useTrainingReminders(
-  preferredStartMin: number,
+  startMin: number,
   todayWorkoutTitle: string | null,
-  isDoneToday: boolean
+  isDoneToday: boolean,
+  weeklyPlan: PlannedDaySlot[],
+  todayDayKey: string
 ) {
-  const isSupported = typeof window !== 'undefined' && 'Notification' in window;
-
-  const [permission, setPermission] = useState<NotificationPermission>(() =>
-    isSupported ? Notification.permission : 'denied'
+  const isSupported = isNative || (typeof window !== 'undefined' && 'Notification' in window);
+  const [enabled, setEnabled] = useState(readFlag);
+  const [permission, setPermission] = useState<string>(() =>
+    isNative ? 'default' : isSupported ? Notification.permission : 'denied'
   );
 
-  const [enabled, setEnabled] = useState<boolean>(() => {
+  const save = (value: boolean) => {
+    setEnabled(value);
     try {
-      return localStorage.getItem(REMINDER_ENABLED_KEY) === 'true';
+      localStorage.setItem(REMINDER_ENABLED_KEY, String(value));
     } catch {
-      return false;
+      // Vale só até fechar o app.
     }
-  });
+  };
 
-  const fireNotification = useCallback(
-    (title: string, body: string) => {
-      if (!isSupported || Notification.permission !== 'granted') return false;
-      try {
-        new Notification(title, {
-          body,
-          icon: '/pwa-192x192.png',
-          badge: '/pwa-192x192.png',
-          tag: 'qg-prf-taf-reminder',
-        });
-        return true;
-      } catch {
-        return false;
-      }
-    },
-    [isSupported]
-  );
-
-  const toggleEnabled = useCallback(async () => {
-    if (!isSupported) return { ok: false, message: 'Notificações não suportadas neste navegador.' };
-
+  const toggleEnabled = async () => {
+    if (!isSupported) return { ok: false, message: 'Este navegador não mostra notificações.' };
     if (enabled) {
-      setEnabled(false);
-      try {
-        localStorage.setItem(REMINDER_ENABLED_KEY, 'false');
-      } catch {
-        // ignore
-      }
-      return { ok: true, message: 'Lembretes diários desativados.' };
+      save(false);
+      return { ok: true, message: 'Lembrete desativado.' };
     }
-
-    let currentPerm = Notification.permission;
-    if (currentPerm === 'default') {
-      currentPerm = await Notification.requestPermission();
-      setPermission(currentPerm);
+    const result = isNative
+      ? (await LocalNotifications.requestPermissions()).display
+      : await Notification.requestPermission();
+    setPermission(result);
+    if (result !== 'granted') {
+      return { ok: false, message: 'Sem permissão para notificar. Libere nas configurações do aparelho.' };
     }
+    save(true);
+    return {
+      ok: true,
+      message: isNative ? 'Lembrete ativado nos dias de treino.' : 'Lembrete ativado. Na versão web ele só aparece com a página aberta.',
+    };
+  };
 
-    if (currentPerm !== 'granted') {
-      return {
-        ok: false,
-        message: 'Permissão de notificação negada. Libere nas configurações do navegador.',
-      };
-    }
-
-    setEnabled(true);
+  const sendTestReminder = async () => {
+    const body = todayWorkoutTitle ? `Hoje: ${todayWorkoutTitle}.` : 'Este é um lembrete de teste.';
+    let ok = false;
     try {
-      localStorage.setItem(REMINDER_ENABLED_KEY, 'true');
-    } catch {
-      // ignore
-    }
-    return { ok: true, message: 'Lembrete diário ativado no seu horário preferencial.' };
-  }, [enabled, isSupported]);
-
-  const sendTestReminder = useCallback(() => {
-    if (!isSupported) return { ok: false, message: 'Notificações não suportadas neste navegador.' };
-    if (Notification.permission !== 'granted') {
-      return { ok: false, message: 'Ative os lembretes primeiro para conceder permissão.' };
-    }
-    const ok = fireNotification(
-      'QG da PRF • Hora do Treino',
-      todayWorkoutTitle
-        ? `Sessão prevista de hoje: ${todayWorkoutTitle}. Bora pontuar no TAF!`
-        : 'Mantenha a constância no seu preparo físico para o TAF da PRF.'
-    );
-    return ok
-      ? { ok: true, message: 'Lembrete de teste enviado.' }
-      : { ok: false, message: 'Não foi possível disparar a notificação neste ambiente.' };
-  }, [fireNotification, isSupported, todayWorkoutTitle]);
-
-  useEffect(() => {
-    if (!enabled || !isSupported || permission !== 'granted' || isDoneToday) return;
-
-    const checkSchedule = () => {
-      const now = new Date();
-      const todayIso = formatLocalIsoDate(now);
-      const nowMin = now.getHours() * 60 + now.getMinutes();
-
-      try {
-        if (localStorage.getItem(REMINDER_LAST_FIRED_KEY) === todayIso) return;
-      } catch {
-        return;
+      if (isNative) {
+        await LocalNotifications.schedule({
+          notifications: [{ id: REMINDER_BASE_ID + 99, title: REMINDER_TITLE, body, schedule: { at: new Date(Date.now() + 2000) } }],
+        });
+        ok = true;
+      } else {
+        ok = await showWebNotification(body);
       }
+    } catch {
+      ok = false;
+    }
+    return ok ? { ok, message: 'Lembrete de teste enviado.' } : { ok, message: 'O lembrete não pôde ser enviado neste aparelho.' };
+  };
 
-      // Fire within a 30-minute window from the preferred start time
-      if (nowMin >= preferredStartMin && nowMin <= preferredStartMin + 30 && todayWorkoutTitle) {
-        const sent = fireNotification(
-          'QG da PRF • Lembrete de Treino',
-          `Hoje é dia de ${todayWorkoutTitle}. Abra o QG para iniciar.`
-        );
-        if (sent) {
-          try {
-            localStorage.setItem(REMINDER_LAST_FIRED_KEY, todayIso);
-          } catch {
-            // ignore
-          }
+  // APK: agenda os próximos dias no sistema.
+  const planKey = weeklyPlan.map((s) => `${s.dayKey}:${s.type}:${s.title}`).join('|');
+  useEffect(() => {
+    if (!isNative) return;
+    const reschedule = async () => {
+      await LocalNotifications.cancel({
+        notifications: Array.from({ length: REMINDER_DAYS }, (_, i) => ({ id: REMINDER_BASE_ID + i })),
+      });
+      if (!enabled) return;
+      const order = weeklyPlan.map((s) => s.dayKey);
+      const start = order.indexOf(todayDayKey);
+      const now = new Date();
+      const notifications = [];
+      for (let i = 0; i < REMINDER_DAYS; i++) {
+        const slot = weeklyPlan[(start + i) % 7];
+        if (!slot || slot.type === 'DESCANSO' || slot.type === 'CORRIDA_REAGENDADA') continue;
+        if (i === 0 && isDoneToday) continue;
+        const at = new Date(now.getFullYear(), now.getMonth(), now.getDate() + i, 0, startMin);
+        if (at <= now) continue;
+        // Só esta semana já tem o treino exato definido.
+        const known = start + i < 7;
+        notifications.push({
+          id: REMINDER_BASE_ID + i,
+          title: REMINDER_TITLE,
+          body: known ? `Hoje: ${slot.title}.` : 'Abra o app para ver o treino de hoje.',
+          schedule: { at, allowWhileIdle: true },
+        });
+      }
+      if (notifications.length) await LocalNotifications.schedule({ notifications });
+    };
+    reschedule().catch(() => undefined);
+  }, [enabled, isDoneToday, planKey, startMin, todayDayKey]);
+
+  // Web: confere a cada minuto enquanto a página está aberta.
+  useEffect(() => {
+    if (isNative || !enabled || permission !== 'granted' || isDoneToday || !todayWorkoutTitle) return;
+    const check = async () => {
+      const now = new Date();
+      const today = formatLocalIsoDate(now);
+      const minute = now.getHours() * 60 + now.getMinutes();
+      if (minute < startMin || minute > startMin + 30) return;
+      try {
+        if (localStorage.getItem(REMINDER_LAST_FIRED_KEY) === today) return;
+        if (await showWebNotification(`Hoje: ${todayWorkoutTitle}.`)) {
+          localStorage.setItem(REMINDER_LAST_FIRED_KEY, today);
         }
+      } catch {
+        // Tenta de novo no próximo minuto.
       }
     };
-
-    checkSchedule();
-    const id = window.setInterval(checkSchedule, 60_000);
+    void check();
+    const id = window.setInterval(() => void check(), 60_000);
     return () => window.clearInterval(id);
-  }, [enabled, fireNotification, isDoneToday, isSupported, permission, preferredStartMin, todayWorkoutTitle]);
+  }, [enabled, isDoneToday, permission, startMin, todayWorkoutTitle]);
 
-  return {
-    isSupported,
-    permission,
-    enabled,
-    toggleEnabled,
-    sendTestReminder,
-  };
+  return { isSupported, permission, enabled, toggleEnabled, sendTestReminder };
 }

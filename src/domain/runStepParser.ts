@@ -1,4 +1,6 @@
-import type { RunStep, RunWorkout, VdotPaces } from './types';
+import type { RunStep, VdotPaces } from './types';
+
+export const UNKNOWN_STEP_PREFIX = 'Bloco livre:';
 
 function splitTopLevelPlus(input: string): string[] {
   const result: string[] = [];
@@ -46,16 +48,22 @@ function inferWorkSeconds(workPart: string, paces: VdotPaces): number {
   return 120;
 }
 
-function inferRecoverySeconds(recPart: string): number {
+function inferRecoverySeconds(recPart: string, paces: VdotPaces): number {
   const minMatch = recPart.match(/(\d+)\s*min/)?.[1];
   if (minMatch) return Number(minMatch) * 60;
 
-  if (/1 km/i.test(recPart)) return 420;
-  if (recPart.includes('600')) return 240;
-  if (recPart.includes('400')) return 165;
-  if (recPart.includes('300')) return 125;
-  if (recPart.includes('200')) return 90;
-  return 90;
+  // Trote por distância: um pouco mais lento que o limite do ritmo leve.
+  const km = /(\d+)\s*km/i.exec(recPart)?.[1];
+  const meters = km ? Number(km) * 1000 : Number(/(\d+)\s*m\b/.exec(recPart)?.[1] ?? 0);
+  return meters > 0 ? Math.round(((paces.easySlowSec + 20) * meters) / 1000) : 90;
+}
+
+function isDistance(part: string): boolean {
+  return /\d+\s*(?:m|km)\b/.test(part.replace(/\d+\s*min/g, '')) || /milha/i.test(part);
+}
+
+function recoveryLabel(kind: string, paces: VdotPaces): string {
+  return /^trote/i.test(kind) ? `Solto: ${paces.easyRange}` : 'Caminhe até o próximo bloco';
 }
 
 function capitalize(str: string): string {
@@ -100,31 +108,36 @@ function appendSegmentSteps(
     return;
   }
 
-  const repWithRecovery = segment.match(/^(\d+)\s*×\s*([^,]+),\s*(trote|descanso)\s+(.+)$/i);
+  const repWithRecovery = segment.match(/^(\d+)\s*×\s*([^,]+),\s*(trote|descanso|caminhada)\s+(.+)$/i);
   if (repWithRecovery) {
     const reps = Math.min(30, Math.max(1, Number(repWithRecovery[1]) || 1));
     const workPart = repWithRecovery[2].trim();
     const recKind = capitalize(repWithRecovery[3].trim());
     const recPart = repWithRecovery[4].trim();
     const workSec = inferWorkSeconds(workPart, paces);
-    const recSec = inferRecoverySeconds(recPart);
+    const recSec = inferRecoverySeconds(recPart, paces);
     const workName = workPart.replace(/\s*\([^)]*\)/g, '').trim();
-    const target = workPart.match(/\(([^)]+)\)/)?.[1] ?? paces.thresholdKm;
+    const isEasy = /leves/i.test(workPart);
+    const target =
+      workPart.match(/\(([^)]+)\)/)?.[1] ??
+      (isEasy ? paces.easyRange : /moderados/i.test(workPart) ? paces.thresholdKm : 'forte e controlado');
 
     for (let r = 1; r <= reps; r++) {
       out.push({
         index: out.length,
-        title: `${prefix}Tiro ${r}/${reps} · ${workName}`,
+        title: `${prefix}${isEasy ? 'Corrida' : 'Tiro'} ${r}/${reps} · ${workName}`,
         targetLabel: `Alvo: ${target}`,
         durationSeconds: workSec,
         type: 'WORK',
+        byDistance: isDistance(workName),
       });
       out.push({
         index: out.length,
         title: `${prefix}${recKind} (${recPart})`,
-        targetLabel: `Solto: ${paces.easyRange}`,
+        targetLabel: recoveryLabel(recKind, paces),
         durationSeconds: recSec,
         type: 'RECOVERY',
+        byDistance: isDistance(recPart),
       });
     }
     return;
@@ -144,13 +157,15 @@ function appendSegmentSteps(
       targetLabel: `Alvo: ${target}`,
       durationSeconds: inferWorkSeconds(workPart, paces),
       type: 'WORK',
+      byDistance: true,
     });
     out.push({
       index: out.length,
       title: `${prefix}${recKind} (${recPart})`,
-      targetLabel: `Solto: ${paces.easyRange}`,
-      durationSeconds: inferRecoverySeconds(recPart),
+      targetLabel: recoveryLabel(recKind, paces),
+      durationSeconds: inferRecoverySeconds(recPart, paces),
       type: 'RECOVERY',
+      byDistance: isDistance(recPart),
     });
     return;
   }
@@ -163,6 +178,7 @@ function appendSegmentSteps(
       targetLabel: `Alvo: ${singleWork[2]}`,
       durationSeconds: parseTimeToSec(singleWork[2]),
       type: 'WORK',
+      byDistance: true,
     });
     return;
   }
@@ -171,20 +187,24 @@ function appendSegmentSteps(
     out.push({
       index: out.length,
       title: `${prefix}${capitalize(segment)}`,
-      targetLabel: `Solto: ${paces.easyRange}`,
-      durationSeconds: inferRecoverySeconds(segment),
+      targetLabel: recoveryLabel(segment, paces),
+      durationSeconds: inferRecoverySeconds(segment, paces),
       type: 'RECOVERY',
+      byDistance: isDistance(segment),
     });
     return;
   }
 
-  const minMatch = segment.match(/^(\d+)(?:\s*[–-]\s*\d+)?\s*min/);
+  const minMatch = segment.match(/^(\d+)(?:\s*[–-]\s*(\d+))?\s*min/);
   if (minMatch) {
-    const mins = Math.min(120, Math.max(1, Number(minMatch[1]) || 15));
+    const mins = Math.min(120, Math.max(1, Math.round((Number(minMatch[1]) + Number(minMatch[2] ?? minMatch[1])) / 2) || 15));
     const type = isLast && !isFirst ? 'COOLDOWN' : 'WARMUP';
+    const isMiddle = !isFirst && !isLast;
     const title =
-      mins >= 45
-        ? `${prefix}Longão (${mins} min)`
+      mins >= 45 || (isFirst && isLast) || / a \d+:\d\d/.test(segment)
+        ? `${prefix}Corrida leve (${mins} min)`
+        : isMiddle
+          ? `${prefix}Trote leve (${mins} min)`
         : type === 'COOLDOWN'
           ? `${prefix}Desaquecimento (${mins} min)`
           : `${prefix}Aquecimento (${mins} min)`;
@@ -198,18 +218,29 @@ function appendSegmentSteps(
     return;
   }
 
-  if (/1 milha/i.test(segment)) {
+  if (/^1 milha leve/i.test(segment)) {
     out.push({
       index: out.length,
-      title: `${prefix}1 Milha (Limiar)`,
-      targetLabel: `Alvo: ${paces.thresholdMile}`,
-      durationSeconds: parseTimeToSec(paces.thresholdMile),
-      type: 'WORK',
+      title: `${prefix}1 milha leve`,
+      targetLabel: `Leve: ${paces.easyRange}`,
+      durationSeconds: Math.round(((paces.easyFastSec + paces.easySlowSec) / 2) * 1.609),
+      type: isLast ? 'COOLDOWN' : 'RECOVERY',
+      byDistance: true,
     });
+    return;
   }
+
+  // Nunca descartar um trecho em silêncio: mostra o texto original como bloco.
+  out.push({
+    index: out.length,
+    title: `${prefix}${UNKNOWN_STEP_PREFIX} ${segment}`,
+    targetLabel: 'Siga o texto do treino',
+    durationSeconds: 5 * 60,
+    type: 'WORK',
+  });
 }
 
-export function parseRunWorkoutSteps(workout: RunWorkout, paces: VdotPaces): RunStep[] {
+export function parseRunWorkoutSteps(workout: { prescription: string }, paces: VdotPaces): RunStep[] {
   const raw = workout.prescription.trim();
   if (/dia da prova/i.test(raw)) {
     return [
@@ -232,7 +263,17 @@ export function parseRunWorkoutSteps(workout: RunWorkout, paces: VdotPaces): Run
       const innerParts = seriesMatch[2]
         .split(',')
         .map((s) => s.trim())
-        .filter(Boolean);
+        .filter(Boolean)
+        // "4×200 m em 0:58", "trote 200 m" formam um bloco só de repetições.
+        .reduce<string[]>((acc, part) => {
+          const previous = acc[acc.length - 1];
+          if (previous && /^\d+\s*×/.test(previous) && /^(trote|descanso)/i.test(part)) {
+            acc[acc.length - 1] = `${previous.replace(/ em (\d+:\d\d)$/, ' ($1)')}, ${part}`;
+          } else {
+            acc.push(part);
+          }
+          return acc;
+        }, []);
       for (let s = 1; s <= seriesCount; s++) {
         innerParts.forEach((inner) => {
           appendSegmentSteps(steps, inner, paces, false, false, `Série ${s}/${seriesCount} · `);

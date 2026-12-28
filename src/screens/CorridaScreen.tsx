@@ -1,11 +1,13 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Check, ChevronRight, Play, Search, SlidersHorizontal, X } from 'lucide-react';
+import { NoticeCard, showToast, useBackClose } from '../components/Dialogs';
+import { Field, FormError, VdotSheet } from '../components/Sheet';
 import { ActionButton, MetadataLine, SegmentedControl } from '../components/UiKit';
-import { estimateRunDurationMinutes } from '../domain/jackDanielsPlan';
+import { estimateRunDurationMinutes, isHardRun, VDOT_MIN_TIROS } from '../domain/jackDanielsPlan';
 import { parseRunWorkoutSteps } from '../domain/runStepParser';
 import type { RunStatus, RunWorkout, TafAppState } from '../domain/types';
 import { pacesForVdot } from '../domain/vdotCalculator';
-import { formatLocalIsoDate } from '../domain/weeklyPlannerEngine';
+import { formatLocalIsoDate, type ExamPlan } from '../domain/weeklyPlannerEngine';
 
 const PHASE_OPTIONS = [
   { key: 'II', label: 'Fase II' },
@@ -17,12 +19,13 @@ const STATUS_FILTERS = [
   { key: 'ALL', label: 'Todos' },
   { key: 'PENDENTE', label: 'Pendentes' },
   { key: 'DONE', label: 'Concluídos' },
+  { key: 'PULADO', label: 'Pulados' },
 ];
 
 const STATUS_OPTIONS: { status: RunStatus; label: string; colorClass: string }[] = [
   { status: 'PENDENTE', label: 'Pendente', colorClass: 'text-[#6B6B76] dark:text-[#8A8A96]' },
   { status: 'FEITO', label: 'Feito', colorClass: 'text-[#15803D] dark:text-[#22C55E]' },
-  { status: 'PARCIAL', label: 'Parcial', colorClass: 'text-[#CA8A04] dark:text-[#EAB308]' },
+  { status: 'PARCIAL', label: 'Parcial', colorClass: 'text-[#8F6204] dark:text-[#EAB308]' },
   { status: 'PULADO', label: 'Pulado', colorClass: 'text-[#DC2626] dark:text-[#EF4444]' },
 ];
 
@@ -41,6 +44,10 @@ function formatIsoShortBr(iso: string | null | undefined): string | null {
 
 export function CorridaScreen({
   state,
+  todayIso,
+  examPlan,
+  nextRun,
+  onSwapEasy,
   selectedWorkoutForEdit,
   onSelectWorkout,
   onStartGuidedRun,
@@ -49,6 +56,10 @@ export function CorridaScreen({
   onCalculateVdotFromTest,
 }: {
   state: TafAppState;
+  todayIso: string;
+  examPlan: ExamPlan | null;
+  nextRun: RunWorkout | null;
+  onSwapEasy: (runId: string, easy: boolean) => void;
   selectedWorkoutForEdit: RunWorkout | null;
   onSelectWorkout: (w: RunWorkout | null) => void;
   onStartGuidedRun: (w: RunWorkout) => void;
@@ -62,25 +73,21 @@ export function CorridaScreen({
   onUpdateVdot: (vdot: number) => void;
   onCalculateVdotFromTest: (distanceMeters: number, timeSeconds: number) => number;
 }) {
-  const [phase, setPhase] = useState('II');
+  const [phase, setPhase] = useState(nextRun?.phase ?? 'II');
   const [statusFilter, setStatusFilter] = useState('ALL');
   const [searchQuery, setSearchQuery] = useState('');
   const [showVdotModal, setShowVdotModal] = useState(false);
-  const [testDist, setTestDist] = useState('3050');
-  const [testMin, setTestMin] = useState('16');
-  const [testSec, setTestSec] = useState('22');
 
   const [inspectedId, setInspectedId] = useState<string | null>(
     selectedWorkoutForEdit?.id ?? null
   );
   const [sheetOpen, setSheetOpen] = useState(Boolean(selectedWorkoutForEdit));
 
-  const todayIso = useMemo(() => formatLocalIsoDate(new Date()), []);
   const yesterdayIso = useMemo(() => {
-    const d = new Date();
-    d.setDate(d.getDate() - 1);
-    return formatLocalIsoDate(d);
-  }, []);
+    const [y, m, d] = todayIso.split('-').map(Number);
+    return formatLocalIsoDate(new Date(y, m - 1, d - 1));
+  }, [todayIso]);
+  const [formError, setFormError] = useState<string | null>(null);
 
   const [editStatus, setEditStatus] = useState<RunStatus>('FEITO');
   const [editDate, setEditDate] = useState(todayIso);
@@ -103,6 +110,7 @@ export function CorridaScreen({
     return state.runWorkouts.filter((r) => {
       if (r.phase !== phase) return false;
       if (statusFilter === 'PENDENTE' && r.status !== 'PENDENTE') return false;
+      if (statusFilter === 'PULADO' && r.status !== 'PULADO') return false;
       if (statusFilter === 'DONE' && r.status !== 'FEITO' && r.status !== 'PARCIAL') return false;
       if (q) {
         const hay = `sem ${r.week} semana ${r.week} ${r.code} ${r.prescription} ${r.notes}`.toLowerCase();
@@ -122,8 +130,9 @@ export function CorridaScreen({
       setEditStatus(activeRun.status === 'PENDENTE' ? 'FEITO' : activeRun.status);
       setEditDate(activeRun.completedDate || todayIso);
       setEditDuration(
-        String(activeRun.durationMin ?? estimateRunDurationMinutes(activeRun.prescription))
+        String(activeRun.durationMin ?? estimateRunDurationMinutes(activeRun.prescription, state.vdot))
       );
+      setFormError(null);
       setEditNotes(activeRun.notes === '---' ? '' : activeRun.notes);
       setSavedFeedback(false);
     }
@@ -141,6 +150,9 @@ export function CorridaScreen({
     [activeRun, paces]
   );
 
+  useBackClose(sheetOpen && Boolean(activeRun), () => closeSheet());
+  const droppedWeeks = useMemo(() => new Set(examPlan?.dropped ?? []), [examPlan]);
+
   const closeSheet = () => {
     setSheetOpen(false);
     onSelectWorkout(null);
@@ -149,18 +161,28 @@ export function CorridaScreen({
   const handleSaveCurrent = () => {
     if (!activeRun) return;
     const isCompletedStatus = editStatus === 'FEITO' || editStatus === 'PARCIAL';
+    const minutes = Number(editDuration.replace(',', '.'));
+    if (isCompletedStatus && !(minutes >= 1 && minutes <= 300)) {
+      setFormError('Informe a duração em minutos, de 1 a 300.');
+      return;
+    }
+    if (isCompletedStatus && (!editDate || editDate > todayIso)) {
+      setFormError('Escolha uma data de hoje ou anterior.');
+      return;
+    }
     onSaveWorkout(
       activeRun.id,
       editStatus,
       editNotes,
-      Number(editDuration) || undefined,
+      isCompletedStatus ? minutes : undefined,
       isCompletedStatus ? editDate || todayIso : undefined
     );
     setSavedFeedback(true);
     window.setTimeout(() => {
       setSavedFeedback(false);
       closeSheet();
-    }, 320);
+      showToast('Registro salvo.');
+    }, 250);
   };
 
   return (
@@ -170,11 +192,11 @@ export function CorridaScreen({
         <div className="p-4 space-y-3.5 border-b border-white/10">
           <div>
             <MetadataLine
-              items={['JACK DANIELS', 'SEMANAS 7–24', 'TABELA 5.2']}
+              items={['JACK DANIELS', 'SEMANAS 7–24']}
               tone="gold"
             />
             <h1 className="font-display text-3xl font-extrabold uppercase tracking-[0.02em] text-[#F5F4EF] mt-1 leading-none">
-              Matriz de Ritmos
+              Seus ritmos
             </h1>
           </div>
 
@@ -184,7 +206,7 @@ export function CorridaScreen({
                 type="button"
                 onClick={() => onUpdateVdot(state.vdot - 1)}
                 aria-label="Diminuir VDOT"
-                className="w-10 h-10 font-mono text-base font-bold text-[#F5F4EF] hover:bg-white/10 cursor-pointer"
+                className="w-11 h-11 font-mono text-base font-bold text-[#F5F4EF] hover:bg-white/10 cursor-pointer"
               >
                 −
               </button>
@@ -195,14 +217,14 @@ export function CorridaScreen({
                 type="button"
                 onClick={() => onUpdateVdot(state.vdot + 1)}
                 aria-label="Aumentar VDOT"
-                className="w-10 h-10 font-mono text-base font-bold text-[#F5F4EF] hover:bg-white/10 cursor-pointer"
+                className="w-11 h-11 font-mono text-base font-bold text-[#F5F4EF] hover:bg-white/10 cursor-pointer"
               >
                 +
               </button>
             </div>
 
             <ActionButton
-              text="Por teste"
+              text="Usar um teste"
               icon={<SlidersHorizontal className="w-3.5 h-3.5" />}
               onClick={() => setShowVdotModal(true)}
               className="px-3.5"
@@ -223,8 +245,8 @@ export function CorridaScreen({
           {[
             { label: 'Leve (E)', value: paces.easyRange },
             { label: 'Moderado (M)', value: paces.moderateRange },
-            { label: 'Intervalo 800m', value: paces.interval800 },
-            { label: 'Tiro 400m (R)', value: paces.rep400 },
+            { label: 'Tiro 800 m (I)', value: paces.interval800 },
+            { label: 'Tiro 400 m (R)', value: paces.rep400 },
           ].map((zone) => (
             <div key={zone.label} className="px-4 py-3 space-y-0.5">
               <span className="text-[10px] font-mono uppercase tracking-[0.08em] text-[#8A8A96] block">
@@ -238,6 +260,13 @@ export function CorridaScreen({
         </div>
       </section>
 
+      {state.vdot < VDOT_MIN_TIROS && (
+        <NoticeCard title="Fase de base: corrida e caminhada">
+          Com VDOT abaixo de {VDOT_MIN_TIROS}, o plano troca os tiros por blocos de corrida leve e caminhada. Eles crescem a cada semana.
+          Quando seu teste passar disso, os tiros voltam sozinhos.
+        </NoticeCard>
+      )}
+
       {/* Filter & Search Stack */}
       <div className="space-y-2.5">
         <SegmentedControl options={PHASE_OPTIONS} selectedKey={phase} onSelect={setPhase} />
@@ -250,10 +279,11 @@ export function CorridaScreen({
           <Search className="w-4 h-4 text-[#8A8A96] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
           <input
             type="text"
+            aria-label="Buscar treino"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             placeholder="Buscar semana, Q1, 400m..."
-            className="w-full h-10 rounded-[4px] bg-white dark:bg-[#121216] border border-[#D6D2C7] dark:border-[#26262E] pl-9 pr-3 text-xs text-[#111114] dark:text-[#F5F4EF] placeholder:text-[#8A8A96] outline-none focus:border-[#EAB308]"
+            className="w-full h-11 rounded-[4px] bg-white dark:bg-[#121216] border border-[#D6D2C7] dark:border-[#26262E] pl-9 pr-3 text-xs text-[#111114] dark:text-[#F5F4EF] placeholder:text-[#6B6B76] dark:placeholder:text-[#8A8A96] outline-none focus:border-[#EAB308]"
           />
         </div>
       </div>
@@ -274,7 +304,7 @@ export function CorridaScreen({
             {filteredRuns.map((run) => {
               const statusMeta =
                 STATUS_OPTIONS.find((s) => s.status === run.status) ?? STATUS_OPTIONS[0];
-              const est = run.durationMin ?? estimateRunDurationMinutes(run.prescription);
+              const est = run.durationMin ?? estimateRunDurationMinutes(run.prescription, state.vdot);
               const selected = activeRun?.id === run.id && sheetOpen;
               return (
                 <button
@@ -303,7 +333,7 @@ export function CorridaScreen({
                         <span className="opacity-35">/</span>
                         <span
                           className={`font-bold ${
-                            selected ? 'text-[#EAB308]' : 'text-[#CA8A04] dark:text-[#EAB308]'
+                            selected ? 'text-[#EAB308]' : 'text-[#8F6204] dark:text-[#EAB308]'
                           }`}
                         >
                           {run.code}
@@ -327,7 +357,8 @@ export function CorridaScreen({
                           selected ? 'text-[#A1A1AA]' : 'text-[#6B6B76] dark:text-[#8A8A96]'
                         }`}
                       >
-                        ~{est} min
+                        {run.durationMin ? '' : '~'}{est} min
+                        {droppedWeeks.has(run.week) && run.status === 'PENDENTE' ? ' · fora do plano até a prova' : ''}
                         {formatIsoShortBr(run.completedDate)
                           ? ` · ${formatIsoShortBr(run.completedDate)}`
                           : ''}
@@ -358,7 +389,7 @@ export function CorridaScreen({
             if (e.target === e.currentTarget) closeSheet();
           }}
         >
-          <div className="animate-sheet-up w-full max-w-[460px] max-h-[86dvh] flex flex-col bg-white dark:bg-[#121216] border-t sm:border-x border-[#D6D2C7] dark:border-[#26262E] rounded-t-[10px] shadow-2xl overflow-hidden">
+          <div role="dialog" aria-modal="true" aria-label={`Treino da semana ${activeRun.week}, ${activeRun.code}`} className="animate-sheet-up w-full max-w-[460px] max-h-[86dvh] flex flex-col bg-white dark:bg-[#121216] border-t sm:border-x border-[#D6D2C7] dark:border-[#26262E] rounded-t-[10px] shadow-2xl overflow-hidden">
             {/* Sticky Sheet Header */}
             <div className="shrink-0 px-5 pt-3 pb-3.5 border-b border-[#E4E0D7] dark:border-[#26262E] space-y-2.5">
               <div className="w-10 h-1 rounded-full bg-[#D6D2C7] dark:bg-[#2E2E38] mx-auto" />
@@ -369,7 +400,7 @@ export function CorridaScreen({
                       `FASE ${activeRun.phase}`,
                       `SEM ${activeRun.week}`,
                       activeRun.code,
-                      `~${activeRun.durationMin ?? estimateRunDurationMinutes(activeRun.prescription)} MIN`,
+                      `${activeRun.durationMin ? '' : '~'}${activeRun.durationMin ?? estimateRunDurationMinutes(activeRun.prescription, state.vdot)} MIN`,
                     ]}
                   />
                   <h2 className="font-display text-2xl font-extrabold uppercase text-[#111114] dark:text-[#F5F4EF] leading-tight">
@@ -380,7 +411,7 @@ export function CorridaScreen({
                   type="button"
                   onClick={closeSheet}
                   aria-label="Fechar detalhes"
-                  className="min-w-[40px] min-h-[40px] rounded-[4px] border border-[#D6D2C7] dark:border-[#26262E] bg-[#F3F1EC] dark:bg-[#1A1A20] flex items-center justify-center text-[#6B6B76] dark:text-[#8A8A96] shrink-0 cursor-pointer"
+                  className="min-w-[44px] min-h-[44px] rounded-[4px] border border-[#D6D2C7] dark:border-[#26262E] bg-[#F3F1EC] dark:bg-[#1A1A20] flex items-center justify-center text-[#6B6B76] dark:text-[#8A8A96] shrink-0 cursor-pointer"
                 >
                   <X className="w-4 h-4" />
                 </button>
@@ -409,6 +440,7 @@ export function CorridaScreen({
                       <button
                         key={opt.status}
                         type="button"
+                        aria-pressed={active}
                         onClick={() => setEditStatus(opt.status)}
                         className={`min-h-[42px] rounded-[4px] text-xs font-semibold border transition-colors cursor-pointer ${
                           active
@@ -466,32 +498,29 @@ export function CorridaScreen({
                 )}
 
                 <div className="grid grid-cols-3 gap-2.5">
-                  <div>
-                    <label className="text-[10px] font-mono uppercase tracking-[0.06em] font-semibold text-[#6B6B76] dark:text-[#8A8A96] block mb-1">
-                      Minutos
-                    </label>
-                    <input
-                      type="number"
-                      inputMode="numeric"
-                      value={editDuration}
-                      onChange={(e) => setEditDuration(e.target.value)}
-                      className="w-full h-11 rounded-[4px] bg-[#F3F1EC] dark:bg-[#0A0A0C] border border-[#D6D2C7] dark:border-[#2E2E38] px-3 text-sm font-mono text-[#111114] dark:text-[#F5F4EF] outline-none focus:border-[#EAB308]"
-                    />
-                  </div>
-                  <div className="col-span-2">
-                    <label className="text-[10px] font-mono uppercase tracking-[0.06em] font-semibold text-[#6B6B76] dark:text-[#8A8A96] block mb-1">
-                      Observações
-                    </label>
-                    <input
-                      type="text"
-                      value={editNotes}
-                      onChange={(e) => setEditNotes(e.target.value)}
-                      placeholder="Ritmo cravado, sensação..."
-                      className="w-full h-11 rounded-[4px] bg-[#F3F1EC] dark:bg-[#0A0A0C] border border-[#D6D2C7] dark:border-[#2E2E38] px-3 text-sm text-[#111114] dark:text-[#F5F4EF] placeholder:text-[#8A8A96] outline-none focus:border-[#EAB308]"
-                    />
-                  </div>
+                  {(editStatus === 'FEITO' || editStatus === 'PARCIAL') && (
+                    <Field label="Minutos" inputMode="numeric" value={editDuration} onChange={(e) => setEditDuration(e.target.value)} />
+                  )}
+                  <Field
+                    className={editStatus === 'FEITO' || editStatus === 'PARCIAL' ? 'col-span-2' : 'col-span-3'}
+                    label="Observações"
+                    placeholder="Ritmo, sensação, dor..."
+                    value={editNotes}
+                    onChange={(e) => setEditNotes(e.target.value)}
+                  />
                 </div>
               </div>
+
+              <FormError text={formError} />
+
+              {activeRun.status === 'PENDENTE' && (activeRun.adaptation || isHardRun(activeRun.prescription)) && (
+                <ActionButton
+                  text={activeRun.adaptation ? 'Voltar ao treino original' : 'Cansado? Trocar por corrida leve'}
+                  variant="secondary"
+                  className="w-full"
+                  onClick={() => onSwapEasy(activeRun.id, !activeRun.adaptation)}
+                />
+              )}
 
               {/* Parsed Interval Blocks */}
               <div className="border-t border-[#E4E0D7] dark:border-[#26262E] pt-4 space-y-2">
@@ -499,7 +528,7 @@ export function CorridaScreen({
                   <span className="uppercase tracking-[0.06em] font-semibold text-[#111114] dark:text-[#F5F4EF]">
                     Blocos e ritmos ({activeSteps.length})
                   </span>
-                  <span className="text-[#CA8A04] dark:text-[#EAB308]">VDOT {state.vdot}</span>
+                  <span className="text-[#8F6204] dark:text-[#EAB308]">VDOT {state.vdot}</span>
                 </div>
                 <div className="divide-y divide-[#E4E0D7] dark:divide-[#202028]">
                   {activeSteps.map((step) => (
@@ -527,7 +556,7 @@ export function CorridaScreen({
             {/* Sticky Bottom Action Bar (Save + Voice Coach Always Visible Without Scrolling) */}
             <div className="shrink-0 px-5 pt-3.5 pb-[max(0.875rem,env(safe-area-inset-bottom))] border-t border-[#E4E0D7] dark:border-[#26262E] bg-[#F3F1EC] dark:bg-[#0E0E12] grid grid-cols-2 gap-2.5">
               <ActionButton
-                text="Com Voz"
+                text="Correr com voz"
                 variant="secondary"
                 icon={<Play className="w-3.5 h-3.5 fill-current" />}
                 onClick={() => {
@@ -537,7 +566,7 @@ export function CorridaScreen({
                 className="w-full"
               />
               <ActionButton
-                text={savedFeedback ? 'Salvo!' : 'Salvar Registro'}
+                text={savedFeedback ? 'Salvo!' : 'Salvar'}
                 variant="primary"
                 icon={<Check className="w-4 h-4" />}
                 onClick={handleSaveCurrent}
@@ -548,84 +577,16 @@ export function CorridaScreen({
         </div>
       )}
 
-      {/* Modal Calcular VDOT por Teste */}
       {showVdotModal && (
-        <div
-          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-end justify-center"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) setShowVdotModal(false);
+        <VdotSheet
+          currentVdot={state.vdot}
+          onTest={(d, s) => {
+            const v = onCalculateVdotFromTest(d, s);
+            showToast(`VDOT ${v} aplicado aos treinos pendentes.`);
+            return v;
           }}
-        >
-          <div className="animate-sheet-up w-full max-w-[460px] bg-white dark:bg-[#121216] border-t sm:border-x border-[#D6D2C7] dark:border-[#26262E] rounded-t-[10px] p-5 space-y-5 safe-bottom shadow-2xl">
-            <div className="w-10 h-1 rounded-full bg-[#D6D2C7] dark:bg-[#2E2E38] mx-auto -mt-1" />
-            <div className="flex items-start justify-between gap-3">
-              <div>
-                <MetadataLine items={['TABELA 5.2 JACK DANIELS']} />
-                <h3 className="font-display text-3xl font-extrabold uppercase text-[#111114] dark:text-[#F5F4EF] mt-1">
-                  Calcular VDOT por Teste
-                </h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowVdotModal(false)}
-                aria-label="Fechar"
-                className="min-w-[44px] min-h-[44px] rounded-[4px] border border-[#D6D2C7] dark:border-[#26262E] bg-[#F3F1EC] dark:bg-[#1A1A20] flex items-center justify-center text-[#6B6B76] dark:text-[#8A8A96] hover:text-[#111114] dark:hover:text-[#F5F4EF] cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <div className="grid grid-cols-3 gap-3">
-              <div>
-                <label className="text-xs font-semibold text-[#47474F] dark:text-[#C4C4CC] block mb-1.5">
-                  Distância (m)
-                </label>
-                <input
-                  type="number"
-                  inputMode="numeric"
-                  value={testDist}
-                  onChange={(e) => setTestDist(e.target.value)}
-                  className="w-full h-11 rounded-[4px] bg-[#F3F1EC] dark:bg-[#0A0A0C] border border-[#D6D2C7] dark:border-[#2E2E38] px-3 text-sm font-mono text-[#111114] dark:text-[#F5F4EF] outline-none focus:border-[#EAB308]"
-                />
-              </div>
-              <div>
-                <label className="text-xs font-semibold text-[#47474F] dark:text-[#C4C4CC] block mb-1.5">
-                  Minutos
-                </label>
-                <input
-                  type="number"
-                  inputMode="numeric"
-                  value={testMin}
-                  onChange={(e) => setTestMin(e.target.value)}
-                  className="w-full h-11 rounded-[4px] bg-[#F3F1EC] dark:bg-[#0A0A0C] border border-[#D6D2C7] dark:border-[#2E2E38] px-3 text-sm font-mono text-[#111114] dark:text-[#F5F4EF] outline-none focus:border-[#EAB308]"
-                />
-              </div>
-              <div>
-                <label className="text-xs font-semibold text-[#47474F] dark:text-[#C4C4CC] block mb-1.5">
-                  Segundos
-                </label>
-                <input
-                  type="number"
-                  inputMode="numeric"
-                  value={testSec}
-                  onChange={(e) => setTestSec(e.target.value)}
-                  className="w-full h-11 rounded-[4px] bg-[#F3F1EC] dark:bg-[#0A0A0C] border border-[#D6D2C7] dark:border-[#2E2E38] px-3 text-sm font-mono text-[#111114] dark:text-[#F5F4EF] outline-none focus:border-[#EAB308]"
-                />
-              </div>
-            </div>
-
-            <ActionButton
-              text="Calcular e Aplicar VDOT"
-              onClick={() => {
-                const d = Number(testDist) || 3050;
-                const s = (Number(testMin) || 16) * 60 + (Number(testSec) || 0);
-                onCalculateVdotFromTest(d, s);
-                setShowVdotModal(false);
-              }}
-              className="w-full"
-            />
-          </div>
-        </div>
+          onClose={() => setShowVdotModal(false)}
+        />
       )}
     </div>
   );

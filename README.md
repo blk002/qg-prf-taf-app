@@ -1,6 +1,6 @@
 # QG da PRF • TAF (App Android + Google AI Studio)
 
-Aplicativo oficial de preparação física para o **TAF da Polícia Rodoviária Federal (PRF)**, construído em **React + Vite + TypeScript + Tailwind CSS + Capacitor Android** para permitir edição visual ao vivo no **Google AI Studio**, geração automática de **APK Android** no GitHub Actions e sincronização em tempo real com o site **QG da PRF** (`blk002/qgdaPRFWILSON`) via **Supabase**.
+Aplicativo de preparação física para o **TAF da Polícia Rodoviária Federal (PRF)**, construído em **React + Vite + TypeScript + Tailwind CSS + Capacitor Android** para permitir edição visual ao vivo no **Google AI Studio**, geração automática de **APK Android** no GitHub Actions e sincronização em tempo real com o site **QG da PRF** (`blk002/qgdaPRFWILSON`) via **Supabase**.
 
 ---
 
@@ -18,6 +18,16 @@ A cada push na branch `main`, o workflow `.github/workflows/build-apk.yml` compi
    - `VITE_SUPABASE_URL` — mesma URL do Supabase usada no site do QG da PRF
    - `VITE_SUPABASE_ANON_KEY` — mesma Anon Key usada no site do QG da PRF
 2. Após qualquer alteração enviada para `main`, abra a aba **Actions** → último workflow **Build Android APK** → baixe o artifact **`qg-prf-taf-apk`**.
+
+O workflow roda `npm test` antes de gerar o APK.
+
+### Assinatura fixa (opcional, recomendada)
+Sem uma chave fixa, cada APK sai com uma assinatura diferente e o Android exige desinstalar o anterior. Para evitar isso, crie uma keystore e cadastre os secrets `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` e `ANDROID_KEY_PASSWORD`. Guarde uma cópia da keystore fora do GitHub.
+
+---
+
+## Regras do TAF usadas no app
+Edital PRF nº 1/2021: mínimo de 2,0 em cada prova e 15 pontos no total (média 3,0). Se sair um edital novo, ajuste `src/domain/prfTafScoring.ts`.
 
 ---
 

@@ -4,8 +4,10 @@ import {
   calcCorrida,
   calcImpulsao,
   calcShuttle,
+  findWeakestTest,
+  sortSimulados,
 } from './prfTafScoring';
-import type { CoachGapInsight, LoggedSet, ReadinessLevel, TafSimulado } from './types';
+import type { CoachGapInsight, ReadinessLevel, TafSimulado } from './types';
 
 export const READINESS_OPTIONS: { level: ReadinessLevel; label: string; shortTip: string }[] = [
   {
@@ -21,28 +23,17 @@ export const READINESS_OPTIONS: { level: ReadinessLevel; label: string; shortTip
   {
     level: 'CANSADO',
     label: 'Cansado',
-    shortTip: 'Fadiga alta: priorize técnica, fique no limite lento do trote leve e evite falhar na barra.',
+    shortTip: 'Fadiga alta: a força de hoje perde uma série por exercício e o tiro pode virar corrida leve.',
   },
 ];
 
-function formatKg(kg: number): string {
-  return kg % 1 === 0 ? String(Math.round(kg)) : kg.toFixed(1);
-}
-
 export function analyzeNextPointGain(history: TafSimulado[]): CoachGapInsight | null {
   if (!history.length) return null;
-  const latest = history[history.length - 1];
+  const latest = sortSimulados(history).at(-1)!;
   const isMale = latest.genero !== 'feminino';
 
-  const scores: [string, number][] = [
-    ['Barra Fixa', latest.ptsBarra],
-    ['Abdominal', latest.ptsAbdominal],
-    ['Impulsão', latest.ptsImpulsao],
-    ['Corrida', latest.ptsCorrida],
-    ['Shuttle Run', latest.ptsShuttle],
-  ];
-  const weakest = scores.reduce((min, cur) => (cur[1] < min[1] ? cur : min), scores[0]);
-  if (weakest[1] >= 5) {
+  const weakest = findWeakestTest(history)!;
+  if (weakest.lastPts >= 5) {
     return {
       testName: 'TAF Completo',
       currentPts: 5,
@@ -51,7 +42,7 @@ export function analyzeNextPointGain(history: TafSimulado[]): CoachGapInsight | 
     };
   }
 
-  switch (weakest[0]) {
+  switch (weakest.name) {
     case 'Barra Fixa': {
       const target = isMale
         ? latest.barra < 3
@@ -64,7 +55,7 @@ export function analyzeNextPointGain(history: TafSimulado[]): CoachGapInsight | 
         testName: 'Barra Fixa',
         currentPts: latest.ptsBarra,
         nextPts,
-        actionTip: `Chegue em ${Math.round(target)} ${unit} (hoje ${Math.round(latest.barra)}) para subir para ${nextPts.toFixed(1)} pts.`,
+        actionTip: `Chegue em ${Math.round(target)} ${unit} (hoje ${Number(latest.barra.toFixed(1))}) para subir para ${nextPts.toFixed(1)} pts.`,
       };
     }
     case 'Abdominal': {
@@ -109,35 +100,19 @@ export function analyzeNextPointGain(history: TafSimulado[]): CoachGapInsight | 
     }
     default: {
       const thresholds = isMale
-        ? [13.9, 13.4, 12.9, 12.4, 11.9, 11.4, 10.9]
-        : [15.9, 15.4, 14.9, 14.4, 13.9, 13.4, 12.9];
+        ? [13.99, 13.49, 12.99, 12.49, 11.99, 11.49, 10.99]
+        : [15.99, 15.49, 14.99, 14.49, 13.99, 13.49, 12.99];
       const next =
         latest.shuttle <= 0
           ? thresholds[0]
-          : (thresholds.find((t) => t < latest.shuttle - 0.01) ?? thresholds[thresholds.length - 1]);
+          : (thresholds.find((t) => t < latest.shuttle && calcShuttle(t, isMale) > latest.ptsShuttle) ?? thresholds[thresholds.length - 1]);
       const nextPts = calcShuttle(next, isMale);
       return {
         testName: 'Shuttle Run',
         currentPts: latest.ptsShuttle,
         nextPts,
-        actionTip: `Baixe para ${next.toFixed(1)} s na ida e volta para cravar ${nextPts.toFixed(1)} pts.`,
+        actionTip: `Baixe para ${next.toFixed(2)} s no shuttle para cravar ${nextPts.toFixed(1)} pts.`,
       };
     }
   }
-}
-
-export function strengthProgressionTip(isTimed: boolean, lastSets?: LoggedSet[]): string {
-  if (!lastSets || !lastSets.length) {
-    return 'Meta hoje: complete todas as séries com técnica limpa para registrar sua base.';
-  }
-  const maxWeight = Math.max(0, ...lastSets.map((s) => s.weightKg));
-  const maxReps = Math.max(0, ...lastSets.map((s) => s.repsOrSeconds));
-  if (isTimed) {
-    return `Meta do treinador: segure ${maxReps + 5}s na melhor série (último: ${maxReps}s).`;
-  }
-  if (maxWeight > 0) {
-    const nextW = maxWeight + 2.5;
-    return `Meta do treinador: busque ${formatKg(nextW)} kg × ${maxReps} ou +1 rep com ${formatKg(maxWeight)} kg.`;
-  }
-  return `Meta do treinador: supere ${maxReps} reps na 1ª série (tente ${maxReps + 1} reps).`;
 }

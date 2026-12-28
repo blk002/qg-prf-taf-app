@@ -13,6 +13,8 @@ import {
 } from 'lucide-react';
 import type { SyncUiState } from '../data/useTafStore';
 import type { SupabaseConfig } from '../domain/types';
+import { formatSyncTime } from '../data/useTafStore';
+import { useBackClose } from './Dialogs';
 import { PWAInstallButton } from './PWAControls';
 
 export function MetadataLine({
@@ -102,8 +104,9 @@ export function SegmentedControl({
           <button
             key={opt.key}
             type="button"
+            aria-pressed={active}
             onClick={() => onSelect(opt.key)}
-            className={`flex-1 sm:flex-initial min-h-[34px] px-3.5 rounded-[3px] text-xs font-semibold whitespace-nowrap transition-colors duration-150 cursor-pointer ${
+            className={`flex-1 sm:flex-initial min-h-[42px] px-3.5 rounded-[3px] text-xs font-semibold whitespace-nowrap transition-colors duration-150 cursor-pointer ${
               active
                 ? 'bg-[#111114] text-[#F5F4EF] dark:bg-[#EAB308] dark:text-[#0A0A0C]'
                 : 'text-[#47474F] hover:text-[#111114] dark:text-[#A1A1AA] dark:hover:text-[#F5F4EF]'
@@ -185,7 +188,8 @@ export function WorkspaceShell({
   isSyncing: boolean;
   reminderEnabled: boolean;
   sidebarStats: {
-    bestScore: number;
+    latestScore: number | null;
+    latestApto: boolean;
     vdot: number;
     completedRuns: number;
     totalRuns: number;
@@ -224,7 +228,7 @@ export function WorkspaceShell({
                 </span>
                 <span
                   key={selectedKey}
-                  className="animate-tab-label font-mono text-[9px] font-semibold uppercase tracking-[0.08em] text-[#CA8A04] dark:text-[#EAB308] block mt-0.5 truncate"
+                  className="animate-tab-label font-mono text-[9px] font-semibold uppercase tracking-[0.08em] text-[#8F6204] dark:text-[#EAB308] block mt-0.5 truncate"
                 >
                   {sectionTitle}
                 </span>
@@ -278,12 +282,14 @@ export function WorkspaceShell({
             <span>
               TAF{' '}
               <strong className="text-[#111114] dark:text-[#F5F4EF]">
-                {sidebarStats.bestScore.toFixed(1)}/25
+                {sidebarStats.latestScore === null
+                  ? 'sem teste'
+                  : `${sidebarStats.latestScore.toFixed(1).replace('.', ',')}/25 ${sidebarStats.latestApto ? 'APTO' : 'INAPTO'}`}
               </strong>
             </span>
             <span>
               VDOT{' '}
-              <strong className="text-[#CA8A04] dark:text-[#EAB308]">{sidebarStats.vdot}</strong>
+              <strong className="text-[#8F6204] dark:text-[#EAB308]">{sidebarStats.vdot}</strong>
             </span>
             <span>
               CORRIDA{' '}
@@ -325,6 +331,7 @@ export function WorkspaceShell({
                 <button
                   key={tab.key}
                   type="button"
+                  aria-current={active ? 'page' : undefined}
                   onClick={() => onSelect(tab.key)}
                   className={`relative flex flex-col items-center justify-center gap-1 min-h-[44px] px-1 transition-colors cursor-pointer ${
                     active
@@ -335,7 +342,7 @@ export function WorkspaceShell({
                   {active && (
                     <span className="absolute top-0 w-9 h-[2px] bg-[#CA8A04] dark:bg-[#EAB308]" />
                   )}
-                  <span className={active ? 'text-[#CA8A04] dark:text-[#EAB308]' : ''}>
+                  <span className={active ? 'text-[#8F6204] dark:text-[#EAB308]' : ''}>
                     {tab.icon}
                   </span>
                   <span className="text-[10px] font-semibold tracking-[0.01em] whitespace-nowrap truncate max-w-full">
@@ -351,7 +358,7 @@ export function WorkspaceShell({
   );
 }
 
-export function TafLineChart({ scores }: { scores: [string, number][] }) {
+export function TafLineChart({ scores }: { scores: [string, number, boolean][] }) {
   if (!scores.length) return null;
   const recent = scores.slice(-10);
   const width = 520;
@@ -361,17 +368,17 @@ export function TafLineChart({ scores }: { scores: [string, number][] }) {
   const innerW = width - padX * 2;
   const innerH = height - padY * 2;
 
-  const points = recent.map(([label, pts], idx) => {
+  const points = recent.map(([label, pts, apto], idx) => {
     const x =
       recent.length === 1
         ? width / 2
         : padX + (idx / (recent.length - 1)) * innerW;
     const clamped = Math.max(0, Math.min(25, pts));
     const y = padY + innerH - (clamped / 25) * innerH;
-    return { x, y, label: label.slice(0, 5), pts };
+    return { x, y, label: label.slice(0, 5), pts, apto };
   });
 
-  const cutoffY = padY + innerH - (12 / 25) * innerH;
+  const cutoffY = padY + innerH - (15 / 25) * innerH;
   const polylinePoints = points.map((p) => `${p.x},${p.y}`).join(' ');
   const areaPoints =
     points.length > 1
@@ -385,7 +392,7 @@ export function TafLineChart({ scores }: { scores: [string, number][] }) {
           Curva de evolução (últimos simulados)
         </span>
         <span className="font-mono text-[#6B6B76] dark:text-[#8A8A96] tabular-nums">
-          Corte oficial: 12.0 pts
+          Mínimo: 15 pts e 2,0 por prova
         </span>
       </div>
 
@@ -412,7 +419,7 @@ export function TafLineChart({ scores }: { scores: [string, number][] }) {
             textAnchor="end"
             className="fill-[#CA8A04] dark:fill-[#EAB308] font-mono text-[9px] font-semibold"
           >
-            12.0
+            15
           </text>
 
           <line
@@ -443,7 +450,7 @@ export function TafLineChart({ scores }: { scores: [string, number][] }) {
                 cx={p.x}
                 cy={p.y}
                 r="4"
-                fill={p.pts >= 12 ? '#22C55E' : '#EF4444'}
+                fill={p.apto ? '#22C55E' : '#EF4444'}
                 stroke="var(--chart-node-stroke)"
                 strokeWidth="2"
               />
@@ -494,14 +501,23 @@ export function AccountSyncModal({
 }) {
   const [email, setEmail] = useState(authConfig.userEmail);
   const [password, setPassword] = useState('');
+  useBackClose(true, onClose);
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-end justify-center">
-      <div className="animate-sheet-up w-full max-w-[460px] bg-white dark:bg-[#121216] border-t sm:border-x border-[#D6D2C7] dark:border-[#26262E] rounded-t-[10px] p-5 space-y-5 safe-bottom max-h-[88dvh] overflow-y-auto shadow-2xl">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Conta e sincronização"
+      className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-end justify-center"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div className="animate-sheet-up w-full max-w-[460px] bg-white dark:bg-[#121216] border-t sm:border-x border-[#D6D2C7] dark:border-[#26262E] rounded-t-[10px] p-5 space-y-5 sheet-bottom max-h-[88dvh] overflow-y-auto shadow-2xl">
         <div className="w-10 h-1 rounded-full bg-[#D6D2C7] dark:bg-[#2E2E38] mx-auto -mt-1 mb-1" />
         <div className="flex items-start justify-between gap-3">
           <div>
-            <MetadataLine items={['Nuvem QG da PRF', 'Supabase']} />
+            <MetadataLine items={['Nuvem QG da PRF']} />
             <h2 className="font-display text-3xl font-extrabold uppercase tracking-[0.02em] text-[#111114] dark:text-[#F5F4EF] mt-1">
               Sincronização em Nuvem
             </h2>
@@ -509,7 +525,7 @@ export function AccountSyncModal({
           <button
             type="button"
             onClick={onClose}
-            aria-label="Fechar modal"
+            aria-label="Fechar"
             className="min-w-[44px] min-h-[44px] rounded-[4px] border border-[#D6D2C7] dark:border-[#26262E] bg-[#F3F1EC] dark:bg-[#1A1A20] flex items-center justify-center text-[#6B6B76] dark:text-[#8A8A96] hover:text-[#111114] dark:hover:text-[#F5F4EF] cursor-pointer"
           >
             <X className="w-4 h-4" />
@@ -537,7 +553,7 @@ export function AccountSyncModal({
                   {authConfig.userEmail}
                 </p>
                 <p className="text-xs font-mono text-[#6B6B76] dark:text-[#8A8A96] mt-0.5">
-                  {lastSyncedAt ? `Último sync: ${lastSyncedAt}` : 'Conectado ao QG da PRF'}
+                  {lastSyncedAt ? `Última sincronização: ${formatSyncTime(lastSyncedAt)}` : 'Conectado ao QG da PRF'}
                 </p>
               </div>
             </div>
@@ -574,30 +590,34 @@ export function AccountSyncModal({
             }}
           >
             <div className="space-y-1.5">
-              <label className="text-xs font-semibold text-[#47474F] dark:text-[#C4C4CC] block">
+              <label htmlFor="sync-email" className="text-xs font-semibold text-[#47474F] dark:text-[#C4C4CC] block">
                 E-mail do QG da PRF
               </label>
               <input
+                id="sync-email"
+                autoComplete="username"
                 type="email"
                 required
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 placeholder="seu@email.com"
-                className="w-full h-11 rounded-[4px] bg-[#F3F1EC] dark:bg-[#0A0A0C] border border-[#D6D2C7] dark:border-[#2E2E38] px-3.5 text-sm text-[#111114] dark:text-[#F5F4EF] placeholder:text-[#8A8A96] outline-none focus:border-[#EAB308]"
+                className="w-full h-11 rounded-[4px] bg-[#F3F1EC] dark:bg-[#0A0A0C] border border-[#D6D2C7] dark:border-[#2E2E38] px-3.5 text-sm text-[#111114] dark:text-[#F5F4EF] placeholder:text-[#6B6B76] dark:placeholder:text-[#8A8A96] outline-none focus:border-[#EAB308]"
               />
             </div>
 
             <div className="space-y-1.5">
-              <label className="text-xs font-semibold text-[#47474F] dark:text-[#C4C4CC] block">
+              <label htmlFor="sync-password" className="text-xs font-semibold text-[#47474F] dark:text-[#C4C4CC] block">
                 Senha
               </label>
               <input
+                id="sync-password"
+                autoComplete="current-password"
                 type="password"
                 required
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder="••••••••"
-                className="w-full h-11 rounded-[4px] bg-[#F3F1EC] dark:bg-[#0A0A0C] border border-[#D6D2C7] dark:border-[#2E2E38] px-3.5 text-sm text-[#111114] dark:text-[#F5F4EF] placeholder:text-[#8A8A96] outline-none focus:border-[#EAB308]"
+                className="w-full h-11 rounded-[4px] bg-[#F3F1EC] dark:bg-[#0A0A0C] border border-[#D6D2C7] dark:border-[#2E2E38] px-3.5 text-sm text-[#111114] dark:text-[#F5F4EF] placeholder:text-[#6B6B76] dark:placeholder:text-[#8A8A96] outline-none focus:border-[#EAB308]"
               />
             </div>
 

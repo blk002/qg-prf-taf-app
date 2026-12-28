@@ -7,8 +7,9 @@ android {
         applicationId "com.qgdaprf.taf"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 1
-        versionName "1.0"
+        // A versão sobe a cada build do GitHub; sem isso o Android não reconhece atualização.
+        versionCode((System.getenv('APP_VERSION_CODE') ?: '1').toInteger())
+        versionName "1.1.${System.getenv('APP_VERSION_CODE') ?: '0'}"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
@@ -16,7 +17,22 @@ android {
             ignoreAssetsPattern '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
         }
     }
+    // Chave fixa opcional, vinda dos secrets do GitHub. Com ela o APK novo instala por cima do antigo.
+    def fixedKeystore = System.getenv('ANDROID_KEYSTORE_FILE')
+    if (fixedKeystore) {
+        signingConfigs {
+            fixed {
+                storeFile file(fixedKeystore)
+                storePassword System.getenv('ANDROID_KEYSTORE_PASSWORD')
+                keyAlias System.getenv('ANDROID_KEY_ALIAS')
+                keyPassword System.getenv('ANDROID_KEY_PASSWORD')
+            }
+        }
+    }
     buildTypes {
+        debug {
+            if (fixedKeystore) signingConfig signingConfigs.fixed
+        }
         release {
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'

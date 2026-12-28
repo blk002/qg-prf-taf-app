@@ -14,12 +14,18 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { ArrowUpRight, Dumbbell, Plus, TrendingUp, X } from 'lucide-react';
+import { ArrowUpRight, Dumbbell, Plus, Trash2, TrendingUp } from 'lucide-react';
+import { askConfirm, showToast } from '../components/Dialogs';
+import { VdotSheet } from '../components/Sheet';
 import { ActionButton, MetadataLine, SegmentedControl } from '../components/UiKit';
+import { avaliarTaf, parseDateToIso, sortSimulados } from '../domain/prfTafScoring';
+import { isLowerBetter } from '../domain/strengthModels';
 import type { TafAppState } from '../domain/types';
 import { calculateVdot, pacesForVdot } from '../domain/vdotCalculator';
 
 interface VdotPoint {
+  /** Ponto do histórico que pode ser apagado; simulados saem pela aba TAF. */
+  checkpointId?: number;
   label: string;
   fullDate: string;
   vdot: number;
@@ -29,15 +35,15 @@ interface VdotPoint {
 }
 
 function parseBrDateToTime(dateStr: string): number {
-  const m = dateStr.match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
-  if (!m) return 0;
-  return new Date(Number(m[3]), Number(m[2]) - 1, Number(m[1])).getTime();
+  const iso = parseDateToIso(dateStr);
+  return iso ? new Date(`${iso}T12:00:00`).getTime() : 0;
 }
 
 export function PerformanceDashboardScreen({
   state,
   isDark,
   onLogVdot,
+  onDeleteVdot,
   onCalculateVdotFromTest,
   onNavigateToTaf,
   onNavigateToRun,
@@ -46,6 +52,7 @@ export function PerformanceDashboardScreen({
   state: TafAppState;
   isDark: boolean;
   onLogVdot: (vdot: number, source: 'manual' | 'teste', note?: string) => void;
+  onDeleteVdot: (id: number) => void;
   onCalculateVdotFromTest: (distanceMeters: number, timeSeconds: number) => number;
   onNavigateToTaf: () => void;
   onNavigateToRun: () => void;
@@ -55,12 +62,6 @@ export function PerformanceDashboardScreen({
   const [selectedExerciseKey, setSelectedExerciseKey] = useState<string>('');
   const [exerciseMetric, setExerciseMetric] = useState<'LOAD' | 'BEST_SET' | 'VOLUME'>('LOAD');
   const [showVdotModal, setShowVdotModal] = useState(false);
-  const [vdotModalMode, setVdotModalMode] = useState<'TESTE' | 'MANUAL'>('TESTE');
-  const [testDist, setTestDist] = useState('2800');
-  const [testMin, setTestMin] = useState('12');
-  const [testSec, setTestSec] = useState('00');
-  const [manualVdot, setManualVdot] = useState(String(state.vdot));
-  const [manualNote, setManualNote] = useState('');
 
   // Editorial PRF Obsidian + Gold + Chalk chart tokens
   const chartGrid = isDark ? '#26262E' : '#DDD8CE';
@@ -93,14 +94,9 @@ export function PerformanceDashboardScreen({
   };
 
   const tafTrendData = useMemo(() => {
-    return [...state.tafHistory]
-      .sort((a, b) => {
-        const ta = parseBrDateToTime(a.data);
-        const tb = parseBrDateToTime(b.data);
-        if (ta && tb && ta !== tb) return ta - tb;
-        return a.id - b.id;
-      })
+    return sortSimulados(state.tafHistory)
       .map((sim) => ({
+        apto: avaliarTaf(sim).apto,
         dateShort: sim.data.slice(0, 5),
         fullDate: sim.data,
         totalPts: Number(sim.totalPts.toFixed(1)),
@@ -109,18 +105,24 @@ export function PerformanceDashboardScreen({
         impulsao: Number(sim.ptsImpulsao.toFixed(1)),
         corrida: Number(sim.ptsCorrida.toFixed(1)),
         shuttle: Number(sim.ptsShuttle.toFixed(1)),
-        impliedVdot: Number(calculateVdot(sim.corrida, 12 * 60).toFixed(1)),
+        impliedVdot: sim.corrida > 0 ? Number(calculateVdot(sim.corrida, 12 * 60).toFixed(1)) : null,
       }));
   }, [state.tafHistory]);
 
   const vdotSeries = useMemo<VdotPoint[]>(() => {
     const raw: { sortKey: number; id: number; point: VdotPoint }[] = [];
 
+    // O teste gravado a partir de um simulado já aparece como simulado no gráfico.
+    const simKeys = new Set(
+      state.tafHistory.map((s) => `${parseBrDateToTime(s.data)}:${Math.round(calculateVdot(s.corrida || 1000, 720))}`)
+    );
     (state.vdotHistory ?? []).forEach((cp) => {
+      if (simKeys.has(`${parseBrDateToTime(cp.dateStr)}:${cp.vdot}`)) return;
       raw.push({
         sortKey: parseBrDateToTime(cp.dateStr) || cp.id,
         id: cp.id,
         point: {
+          checkpointId: cp.id,
           label: cp.dateStr.slice(0, 5),
           fullDate: cp.dateStr,
           vdot: cp.vdot,
@@ -189,11 +191,13 @@ export function PerformanceDashboardScreen({
       const items = state.runWorkouts.filter((r) => r.phase === ph);
       const feitos = items.filter((r) => r.status === 'FEITO').length;
       const parciais = items.filter((r) => r.status === 'PARCIAL').length;
-      const pendentes = items.length - feitos - parciais;
+      const pulados = items.filter((r) => r.status === 'PULADO').length;
+      const pendentes = items.length - feitos - parciais - pulados;
       return {
         fase: `Fase ${ph}`,
         feitos,
         parciais,
+        pulados,
         pendentes,
         total: items.length,
       };
@@ -203,7 +207,7 @@ export function PerformanceDashboardScreen({
   const currentPaces = useMemo(() => pacesForVdot(state.vdot), [state.vdot]);
   const vdotDelta =
     vdotSeries.length >= 2
-      ? Number((vdotSeries[vdotSeries.length - 1].vdot - vdotSeries[0].vdot).toFixed(1))
+      ? state.vdot - Math.round(vdotSeries[0].vdot)
       : null;
 
   const latestTaf = tafTrendData[tafTrendData.length - 1] ?? null;
@@ -211,7 +215,7 @@ export function PerformanceDashboardScreen({
   const tafDelta =
     latestTaf && prevTaf ? Number((latestTaf.totalPts - prevTaf.totalPts).toFixed(1)) : null;
 
-  const passCount = state.tafHistory.filter((s) => s.totalPts >= 12).length;
+  const passCount = state.tafHistory.filter((s) => avaliarTaf(s).apto).length;
   const passRate =
     state.tafHistory.length > 0 ? Math.round((passCount / state.tafHistory.length) * 100) : 0;
 
@@ -230,6 +234,7 @@ export function PerformanceDashboardScreen({
         id: string;
         name: string;
         isTimed: boolean;
+        lowerIsBetter: boolean;
         points: {
           dateShort: string;
           fullDate: string;
@@ -250,11 +255,14 @@ export function PerformanceDashboardScreen({
         const entry = map.get(key) ?? {
           id: key,
           name: ex.exerciseName,
-          isTimed: ex.isTimed,
+          isTimed: ex.isTimed || isLowerBetter(ex),
+          lowerIsBetter: isLowerBetter(ex),
           points: [],
         };
         const maxWeightKg = Math.max(...ex.sets.map((s) => s.weightKg));
-        const bestRepsOrSec = Math.max(...ex.sets.map((s) => s.repsOrSeconds));
+        const marks = ex.sets.map((s) => s.repsOrSeconds).filter((v) => v > 0);
+        if (!marks.length) return;
+        const bestRepsOrSec = isLowerBetter(ex) ? Math.min(...marks) : Math.max(...marks);
         const totalRepsOrSec = ex.sets.reduce((acc, s) => acc + s.repsOrSeconds, 0);
         const volumeKg = Math.round(
           ex.sets.reduce((acc, s) => acc + s.weightKg * s.repsOrSeconds, 0)
@@ -286,8 +294,14 @@ export function PerformanceDashboardScreen({
   const effectiveExerciseMetric =
     exerciseMetric === 'LOAD' && !activeExerciseHasLoad ? 'BEST_SET' : exerciseMetric;
 
+  const bestMark = activeExerciseAnalytics
+    ? (activeExerciseAnalytics.lowerIsBetter ? Math.min : Math.max)(
+        ...activeExerciseAnalytics.points.map((p) => p.bestRepsOrSec)
+      )
+    : 0;
+
   const vdotDomainMin = Math.max(
-    25,
+    15,
     Math.floor(Math.min(...vdotSeries.map((p) => p.vdot), state.vdot) - 3)
   );
   const vdotDomainMax = Math.min(
@@ -301,20 +315,16 @@ export function PerformanceDashboardScreen({
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 border-b border-[#D6D2C7] dark:border-[#26262E] pb-5">
         <div>
           <MetadataLine
-            items={['ANÁLISE LONGITUDINAL VDOT', 'TENDÊNCIAS TAF PRF', 'PROGRESSÃO DE CARGA']}
+            items={['VDOT', 'SIMULADOS', 'CARGA']}
           />
           <h1 className="font-display text-4xl sm:text-5xl font-extrabold uppercase tracking-[0.01em] text-[#111114] dark:text-[#F5F4EF] mt-1 leading-none">
             Painel de Desempenho
           </h1>
         </div>
         <ActionButton
-          text="Registrar Marco VDOT"
+          text="Atualizar VDOT"
           icon={<Plus className="w-4 h-4 stroke-[2.5]" />}
-          onClick={() => {
-            setManualVdot(String(state.vdot));
-            setManualNote('');
-            setShowVdotModal(true);
-          }}
+          onClick={() => setShowVdotModal(true)}
           className="self-start sm:self-auto"
         />
       </div>
@@ -326,7 +336,7 @@ export function PerformanceDashboardScreen({
             VDOT Atual
           </span>
           <div className="flex items-baseline gap-2">
-            <span className="font-display text-4xl font-extrabold text-[#CA8A04] dark:text-[#EAB308] leading-none tabular-nums">
+            <span className="font-display text-4xl font-extrabold text-[#8F6204] dark:text-[#EAB308] leading-none tabular-nums">
               {state.vdot}
             </span>
             {vdotDelta !== null && (
@@ -337,7 +347,7 @@ export function PerformanceDashboardScreen({
                     : 'text-[#DC2626] dark:text-[#EF4444]'
                 }`}
               >
-                {vdotDelta >= 0 ? `+${vdotDelta}` : vdotDelta}
+                {vdotDelta >= 0 ? `+${vdotDelta}` : vdotDelta} desde o início
               </span>
             )}
           </div>
@@ -352,7 +362,7 @@ export function PerformanceDashboardScreen({
           </span>
           <div className="flex items-baseline gap-2">
             <span className="font-display text-4xl font-extrabold text-[#111114] dark:text-[#F5F4EF] leading-none tabular-nums">
-              {latestTaf ? latestTaf.totalPts.toFixed(1) : '—'}
+              {latestTaf ? latestTaf.totalPts.toFixed(1).replace('.', ',') : '—'}
             </span>
             {tafDelta !== null && (
               <span
@@ -362,40 +372,40 @@ export function PerformanceDashboardScreen({
                     : 'text-[#DC2626] dark:text-[#EF4444]'
                 }`}
               >
-                {tafDelta >= 0 ? `+${tafDelta.toFixed(1)}` : tafDelta.toFixed(1)} pts
+                {tafDelta >= 0 ? `+${tafDelta.toFixed(1).replace('.', ',')}` : tafDelta.toFixed(1).replace('.', ',')} pts
               </span>
             )}
           </div>
           <span className="text-xs text-[#6B6B76] dark:text-[#8A8A96] block">
             {latestTaf
-              ? latestTaf.totalPts >= 12
+              ? latestTaf.apto
                 ? `Apto em ${latestTaf.fullDate}`
-                : `Abaixo do corte em ${latestTaf.fullDate}`
+                : `Inapto em ${latestTaf.fullDate}`
               : 'Nenhum simulado registrado'}
           </span>
         </div>
 
         <div className="p-4 sm:p-5 space-y-1.5">
           <span className="text-[10px] font-mono uppercase tracking-[0.08em] text-[#6B6B76] dark:text-[#8A8A96] block">
-            Taxa de Aprovação
+            Simulados aprovados
           </span>
           <span className="font-display text-4xl font-extrabold text-[#111114] dark:text-[#F5F4EF] leading-none tabular-nums block">
             {state.tafHistory.length > 0 ? `${passRate}%` : '—'}
           </span>
           <span className="text-xs font-mono text-[#6B6B76] dark:text-[#8A8A96] block tabular-nums">
-            {passCount} de {state.tafHistory.length} acima de 12.0 pts
+            {passCount} de {state.tafHistory.length} com 15 pts e 2,0 por prova
           </span>
         </div>
 
         <div className="p-4 sm:p-5 space-y-1.5">
           <span className="text-[10px] font-mono uppercase tracking-[0.08em] text-[#6B6B76] dark:text-[#8A8A96] block">
-            Adesão na Corrida
+            Progresso do plano
           </span>
           <span className="font-display text-4xl font-extrabold text-[#111114] dark:text-[#F5F4EF] leading-none tabular-nums block">
             {runAdherence}%
           </span>
           <span className="text-xs font-mono text-[#6B6B76] dark:text-[#8A8A96] block tabular-nums">
-            {completedRuns}/{totalRuns} sessões concluídas
+            {completedRuns}/{totalRuns} corridas feitas
           </span>
         </div>
       </section>
@@ -411,8 +421,8 @@ export function PerformanceDashboardScreen({
               </h2>
               <p className="text-xs text-[#6B6B76] dark:text-[#8A8A96] mt-0.5">
                 {tafChartMode === 'TOTAL'
-                  ? 'Pontuação geral de 0 a 25 pts com linha de corte oficial em 12.0'
-                  : 'Comparativo longitudinal das 5 provas (escala 0 a 5.0 pts)'}
+                  ? 'Pontuação de 0 a 25. A linha marca o mínimo de 15; também é preciso 2,0 em cada prova.'
+                  : 'Nota de cada prova, de 0 a 5. Abaixo de 2,0 elimina.'}
               </p>
             </div>
             <SegmentedControl
@@ -449,7 +459,7 @@ export function PerformanceDashboardScreen({
                 {tafChartMode === 'TOTAL' ? (
                   <AreaChart
                     data={tafTrendData}
-                    margin={{ top: 12, right: 16, left: -12, bottom: 0 }}
+                    margin={{ top: 12, right: 16, left: -8, bottom: 0 }}
                   >
                     <defs>
                       <linearGradient id="tafScoreFill" x1="0" y1="0" x2="0" y2="1">
@@ -466,18 +476,18 @@ export function PerformanceDashboardScreen({
                     />
                     <YAxis
                       domain={[0, 25]}
-                      ticks={[0, 5, 12, 18, 25]}
+                      ticks={[0, 5, 10, 15, 20, 25]}
                       tick={{ fontSize: 11, fill: chartAxis, fontFamily: 'IBM Plex Mono' }}
                       axisLine={false}
                       tickLine={false}
                     />
                     <ReferenceLine
-                      y={12}
+                      y={15}
                       stroke={chartGold}
                       strokeDasharray="4 4"
                       strokeWidth={1.5}
                       label={{
-                        value: 'Corte 12.0',
+                        value: 'Mínimo 15',
                         position: 'insideTopRight',
                         fill: chartGold,
                         fontSize: 11,
@@ -496,22 +506,22 @@ export function PerformanceDashboardScreen({
                               </span>
                               <span
                                 className={`font-mono font-bold ${
-                                  row.totalPts >= 12
+                                  row.apto
                                     ? 'text-[#15803D] dark:text-[#22C55E]'
                                     : 'text-[#DC2626] dark:text-[#EF4444]'
                                 }`}
                               >
-                                {row.totalPts.toFixed(1)} / 25 pts
+                                {row.totalPts.toFixed(1).replace('.', ',')} / 25 pts
                               </span>
                             </div>
                             <div className="grid grid-cols-2 gap-x-4 gap-y-0.5 font-mono text-[11px] text-[#47474F] dark:text-[#C4C4CC]">
-                              <span>Barra: {row.barra.toFixed(1)}</span>
-                              <span>Abdom.: {row.abdominal.toFixed(1)}</span>
-                              <span>Impulsão: {row.impulsao.toFixed(1)}</span>
-                              <span>Corrida: {row.corrida.toFixed(1)}</span>
-                              <span>Shuttle: {row.shuttle.toFixed(1)}</span>
-                              <span className="text-[#CA8A04] dark:text-[#EAB308]">
-                                VDOT: {row.impliedVdot}
+                              <span>Barra: {row.barra.toFixed(1).replace('.', ',')}</span>
+                              <span>Abdom.: {row.abdominal.toFixed(1).replace('.', ',')}</span>
+                              <span>Impulsão: {row.impulsao.toFixed(1).replace('.', ',')}</span>
+                              <span>Corrida: {row.corrida.toFixed(1).replace('.', ',')}</span>
+                              <span>Shuttle: {row.shuttle.toFixed(1).replace('.', ',')}</span>
+                              <span className="text-[#8F6204] dark:text-[#EAB308]">
+                                VDOT: {row.impliedVdot ?? '—'}
                               </span>
                             </div>
                           </div>
@@ -532,7 +542,7 @@ export function PerformanceDashboardScreen({
                 ) : (
                   <LineChart
                     data={tafTrendData}
-                    margin={{ top: 12, right: 16, left: -16, bottom: 0 }}
+                    margin={{ top: 12, right: 16, left: -8, bottom: 0 }}
                   >
                     <CartesianGrid strokeDasharray="3 3" stroke={chartGrid} vertical={false} />
                     <XAxis
@@ -566,7 +576,7 @@ export function PerformanceDashboardScreen({
                       type="monotone"
                       dataKey="abdominal"
                       name="Abdominal"
-                      stroke="#A1A1AA"
+                      stroke={isDark ? '#60A5FA' : '#1D4ED8'}
                       strokeWidth={2}
                       dot={{ r: 3 }}
                     />
@@ -574,7 +584,7 @@ export function PerformanceDashboardScreen({
                       type="monotone"
                       dataKey="impulsao"
                       name="Impulsão"
-                      stroke="#F59E0B"
+                      stroke={isDark ? '#F472B6' : '#BE185D'}
                       strokeWidth={2}
                       dot={{ r: 3 }}
                     />
@@ -608,7 +618,7 @@ export function PerformanceDashboardScreen({
               Progresso de VDOT
             </h2>
             <p className="text-xs text-[#6B6B76] dark:text-[#8A8A96] mt-0.5">
-              Histórico combinado de testes de pista, ajustes manuais e simulados de 12 min
+              Testes de corrida, ajustes manuais e simulados de 12 minutos
             </p>
           </div>
 
@@ -616,7 +626,7 @@ export function PerformanceDashboardScreen({
             <ResponsiveContainer width="100%" height="100%">
               <AreaChart
                 data={vdotSeries}
-                margin={{ top: 12, right: 16, left: -16, bottom: 0 }}
+                margin={{ top: 12, right: 16, left: -8, bottom: 0 }}
               >
                 <defs>
                   <linearGradient id="vdotFill" x1="0" y1="0" x2="0" y2="1">
@@ -660,7 +670,7 @@ export function PerformanceDashboardScreen({
                           <span className="font-mono text-[#6B6B76] dark:text-[#8A8A96]">
                             {p.fullDate}
                           </span>
-                          <span className="font-mono font-bold text-[#CA8A04] dark:text-[#EAB308]">
+                          <span className="font-mono font-bold text-[#8F6204] dark:text-[#EAB308]">
                             VDOT {p.vdot}
                           </span>
                         </div>
@@ -691,6 +701,35 @@ export function PerformanceDashboardScreen({
             </ResponsiveContainer>
           </div>
 
+          {(state.vdotHistory ?? []).length > 0 && (
+            <ul className="divide-y divide-[#E4E0D7] dark:divide-[#26262E] border-t border-[#E4E0D7] dark:border-[#26262E]">
+              {[...(state.vdotHistory ?? [])].reverse().slice(0, 6).map((v) => (
+                <li key={v.id} className="flex items-center justify-between gap-3 text-xs text-[#111114] dark:text-[#F5F4EF]">
+                  <span className="min-w-0 truncate">
+                    <strong className="font-mono">{v.vdot}</strong> · {v.dateStr} · {v.source === 'teste' ? 'teste' : 'manual'}
+                    {v.note ? ` · ${v.note}` : ''}
+                  </span>
+                  <button
+                    type="button"
+                    aria-label={`Excluir registro de VDOT de ${v.dateStr}`}
+                    onClick={async () => {
+                      const ok = await askConfirm({
+                        title: 'Excluir registro?',
+                        body: `O ponto de VDOT ${v.vdot} (${v.dateStr}) sai do gráfico. Seu VDOT atual não muda.`,
+                        confirmLabel: 'Excluir',
+                        danger: true,
+                      });
+                      if (ok) onDeleteVdot(v.id);
+                    }}
+                    className="w-11 h-11 inline-flex items-center justify-center text-[#6B6B76] dark:text-[#8A8A96] shrink-0 cursor-pointer"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+
           {vdotSeries.length <= 1 && (
             <p className="text-xs text-[#6B6B76] dark:text-[#8A8A96] border-t border-[#E4E0D7] dark:border-[#26262E] pt-3">
               Registre novos testes de pista ou simulados de 12 minutos para traçar sua curva completa de evolução aeróbica.
@@ -708,7 +747,7 @@ export function PerformanceDashboardScreen({
               Equilíbrio por Prova TAF
             </h2>
             <p className="text-xs text-[#6B6B76] dark:text-[#8A8A96] mt-0.5">
-              Último simulado comparado ao recorde pessoal em cada exercício (0 a 5.0 pts)
+              Último simulado e seu recorde em cada prova. A linha marca o mínimo de 2,0.
             </p>
           </div>
 
@@ -726,7 +765,7 @@ export function PerformanceDashboardScreen({
               <ResponsiveContainer width="100%" height="100%">
                 <BarChart
                   data={disciplineComparison}
-                  margin={{ top: 10, right: 12, left: -16, bottom: 0 }}
+                  margin={{ top: 10, right: 12, left: -8, bottom: 0 }}
                   barGap={6}
                 >
                   <CartesianGrid strokeDasharray="3 3" stroke={chartGrid} vertical={false} />
@@ -744,7 +783,7 @@ export function PerformanceDashboardScreen({
                     tickLine={false}
                   />
                   <ReferenceLine
-                    y={2.4}
+                    y={2}
                     stroke={isDark ? '#52525B' : '#A1A1AA'}
                     strokeDasharray="3 3"
                   />
@@ -783,13 +822,13 @@ export function PerformanceDashboardScreen({
                 Execução do Ciclo de Corrida
               </h2>
               <p className="text-xs text-[#6B6B76] dark:text-[#8A8A96] mt-0.5">
-                Distribuição real de treinos concluídos, parciais e pendentes por fase
+                Treinos feitos, parciais, pulados e pendentes em cada fase
               </p>
             </div>
             <button
               type="button"
               onClick={onNavigateToRun}
-              className="text-xs font-mono font-bold uppercase text-[#CA8A04] dark:text-[#EAB308] hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+              className="min-h-[44px] text-xs font-mono font-bold uppercase text-[#8F6204] dark:text-[#EAB308] hover:underline whitespace-nowrap shrink-0 cursor-pointer"
             >
               Abrir plano
             </button>
@@ -799,7 +838,7 @@ export function PerformanceDashboardScreen({
             <ResponsiveContainer width="100%" height="100%">
               <BarChart
                 data={phaseProgressData}
-                margin={{ top: 10, right: 12, left: -16, bottom: 0 }}
+                margin={{ top: 10, right: 12, left: -8, bottom: 0 }}
               >
                 <CartesianGrid strokeDasharray="3 3" stroke={chartGrid} vertical={false} />
                 <XAxis
@@ -833,6 +872,13 @@ export function PerformanceDashboardScreen({
                   name="Parciais"
                   stackId="runs"
                   fill={chartGold}
+                  maxBarSize={44}
+                />
+                <Bar
+                  dataKey="pulados"
+                  name="Pulados"
+                  stackId="runs"
+                  fill={isDark ? '#B45353' : '#DC2626'}
                   maxBarSize={44}
                 />
                 <Bar
@@ -934,7 +980,7 @@ export function PerformanceDashboardScreen({
                 <span className="font-mono text-lg sm:text-xl font-bold text-[#111114] dark:text-[#F5F4EF] tabular-nums">
                   {activeExerciseHasLoad
                     ? `${Math.max(...activeExerciseAnalytics.points.map((p) => p.maxWeightKg))} kg`
-                    : `${Math.max(...activeExerciseAnalytics.points.map((p) => p.bestRepsOrSec))} ${
+                    : `${bestMark} ${
                         activeExerciseAnalytics.isTimed ? 's' : 'reps'
                       }`}
                 </span>
@@ -943,9 +989,9 @@ export function PerformanceDashboardScreen({
                 <span className="text-[10px] font-mono uppercase tracking-[0.06em] text-[#6B6B76] dark:text-[#8A8A96] block">
                   {activeExerciseHasLoad ? 'Melhor Série' : 'Total Máx./Sessão'}
                 </span>
-                <span className="font-mono text-lg sm:text-xl font-bold text-[#CA8A04] dark:text-[#EAB308] tabular-nums">
+                <span className="font-mono text-lg sm:text-xl font-bold text-[#8F6204] dark:text-[#EAB308] tabular-nums">
                   {activeExerciseHasLoad
-                    ? `${Math.max(...activeExerciseAnalytics.points.map((p) => p.bestRepsOrSec))} ${
+                    ? `${bestMark} ${
                         activeExerciseAnalytics.isTimed ? 's' : 'reps'
                       }`
                     : `${Math.max(...activeExerciseAnalytics.points.map((p) => p.totalRepsOrSec))} ${
@@ -967,7 +1013,7 @@ export function PerformanceDashboardScreen({
               <ResponsiveContainer width="100%" height="100%">
                 <AreaChart
                   data={activeExerciseAnalytics.points}
-                  margin={{ top: 10, right: 16, left: -12, bottom: 0 }}
+                  margin={{ top: 10, right: 16, left: -8, bottom: 0 }}
                 >
                   <defs>
                     <linearGradient id="strengthExFill" x1="0" y1="0" x2="0" y2="1">
@@ -1024,125 +1070,20 @@ export function PerformanceDashboardScreen({
         )}
       </section>
 
-      {/* Modal: Log VDOT Checkpoint */}
       {showVdotModal && (
-        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
-          <div className="w-full max-w-md bg-white dark:bg-[#121216] border border-[#D6D2C7] dark:border-[#26262E] rounded-t-[6px] sm:rounded-[6px] p-5 sm:p-6 space-y-5 safe-bottom shadow-2xl">
-            <div className="sm:hidden w-10 h-1 rounded-full bg-[#D6D2C7] dark:bg-[#2E2E38] mx-auto -mt-1 mb-1" />
-            <div className="flex items-start justify-between gap-3">
-              <div>
-                <MetadataLine items={['HISTÓRICO DE EVOLUÇÃO']} />
-                <h3 className="font-display text-3xl font-extrabold uppercase text-[#111114] dark:text-[#F5F4EF] mt-1">
-                  Registrar Marco VDOT
-                </h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowVdotModal(false)}
-                aria-label="Fechar"
-                className="min-w-[44px] min-h-[44px] rounded-[4px] border border-[#D6D2C7] dark:border-[#26262E] bg-[#F3F1EC] dark:bg-[#1A1A20] flex items-center justify-center text-[#6B6B76] dark:text-[#8A8A96] hover:text-[#111114] dark:hover:text-[#F5F4EF] cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <SegmentedControl
-              options={[
-                { key: 'TESTE', label: 'Por Teste de Pista' },
-                { key: 'MANUAL', label: 'Valor Direto' },
-              ]}
-              selectedKey={vdotModalMode}
-              onSelect={(k) => setVdotModalMode(k as 'TESTE' | 'MANUAL')}
-            />
-
-            {vdotModalMode === 'TESTE' ? (
-              <div className="space-y-4">
-                <div className="grid grid-cols-3 gap-3">
-                  <div>
-                    <label className="text-xs font-semibold text-[#47474F] dark:text-[#C4C4CC] block mb-1.5">
-                      Distância (m)
-                    </label>
-                    <input
-                      type="number"
-                      value={testDist}
-                      onChange={(e) => setTestDist(e.target.value)}
-                      className="w-full h-11 rounded-[4px] bg-[#F3F1EC] dark:bg-[#0A0A0C] border border-[#D6D2C7] dark:border-[#2E2E38] px-3 text-sm font-mono text-[#111114] dark:text-[#F5F4EF] outline-none focus:border-[#EAB308]"
-                    />
-                  </div>
-                  <div>
-                    <label className="text-xs font-semibold text-[#47474F] dark:text-[#C4C4CC] block mb-1.5">
-                      Minutos
-                    </label>
-                    <input
-                      type="number"
-                      value={testMin}
-                      onChange={(e) => setTestMin(e.target.value)}
-                      className="w-full h-11 rounded-[4px] bg-[#F3F1EC] dark:bg-[#0A0A0C] border border-[#D6D2C7] dark:border-[#2E2E38] px-3 text-sm font-mono text-[#111114] dark:text-[#F5F4EF] outline-none focus:border-[#EAB308]"
-                    />
-                  </div>
-                  <div>
-                    <label className="text-xs font-semibold text-[#47474F] dark:text-[#C4C4CC] block mb-1.5">
-                      Segundos
-                    </label>
-                    <input
-                      type="number"
-                      value={testSec}
-                      onChange={(e) => setTestSec(e.target.value)}
-                      className="w-full h-11 rounded-[4px] bg-[#F3F1EC] dark:bg-[#0A0A0C] border border-[#D6D2C7] dark:border-[#2E2E38] px-3 text-sm font-mono text-[#111114] dark:text-[#F5F4EF] outline-none focus:border-[#EAB308]"
-                    />
-                  </div>
-                </div>
-                <ActionButton
-                  text="Calcular e Salvar no Gráfico"
-                  onClick={() => {
-                    const d = Number(testDist) || 2800;
-                    const s = (Number(testMin) || 12) * 60 + (Number(testSec) || 0);
-                    onCalculateVdotFromTest(d, s);
-                    setShowVdotModal(false);
-                  }}
-                  className="w-full"
-                />
-              </div>
-            ) : (
-              <div className="space-y-4">
-                <div>
-                  <label className="text-xs font-semibold text-[#47474F] dark:text-[#C4C4CC] block mb-1.5">
-                    Índice VDOT (30 a 65)
-                  </label>
-                  <input
-                    type="number"
-                    min={30}
-                    max={65}
-                    value={manualVdot}
-                    onChange={(e) => setManualVdot(e.target.value)}
-                    className="w-full h-11 rounded-[4px] bg-[#F3F1EC] dark:bg-[#0A0A0C] border border-[#D6D2C7] dark:border-[#2E2E38] px-3 text-sm font-mono text-[#111114] dark:text-[#F5F4EF] outline-none focus:border-[#EAB308]"
-                  />
-                </div>
-                <div>
-                  <label className="text-xs font-semibold text-[#47474F] dark:text-[#C4C4CC] block mb-1.5">
-                    Observação (opcional)
-                  </label>
-                  <input
-                    type="text"
-                    value={manualNote}
-                    onChange={(e) => setManualNote(e.target.value)}
-                    placeholder="Ex.: Pós-semana 12, pista oficial..."
-                    className="w-full h-11 rounded-[4px] bg-[#F3F1EC] dark:bg-[#0A0A0C] border border-[#D6D2C7] dark:border-[#2E2E38] px-3 text-sm text-[#111114] dark:text-[#F5F4EF] placeholder:text-[#8A8A96] outline-none focus:border-[#EAB308]"
-                  />
-                </div>
-                <ActionButton
-                  text="Salvar Marco VDOT"
-                  onClick={() => {
-                    onLogVdot(Number(manualVdot) || state.vdot, 'manual', manualNote);
-                    setShowVdotModal(false);
-                  }}
-                  className="w-full"
-                />
-              </div>
-            )}
-          </div>
-        </div>
+        <VdotSheet
+          currentVdot={state.vdot}
+          onTest={(d, s) => {
+            const v = onCalculateVdotFromTest(d, s);
+            showToast(`VDOT ${v} aplicado aos treinos pendentes.`);
+            return v;
+          }}
+          onManual={(v, note) => onLogVdot(v, 'manual', note)}
+          onClose={() => setShowVdotModal(false)}
+        />
       )}
     </div>
   );
 }
+
+export default PerformanceDashboardScreen;

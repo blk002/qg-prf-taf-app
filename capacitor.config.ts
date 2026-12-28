@@ -5,7 +5,9 @@ const config: CapacitorConfig = {
   appName: 'QG da PRF • TAF',
   webDir: 'dist',
   android: {
-    backgroundColor: '#000000',
+    backgroundColor: '#0A0A0C',
+    // Android 15+ desenha sob as barras do sistema; o Capacitor aplica as margens.
+    adjustMarginsForEdgeToEdge: 'auto',
   },
 };
 

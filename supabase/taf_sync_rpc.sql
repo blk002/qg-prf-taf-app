@@ -1,7 +1,7 @@
 -- ============================================================================
 -- QG da PRF • TAF (App Android) — RPCs seguras de sincronização no Supabase
 -- ----------------------------------------------------------------------------
--- Execute este script UMA VEZ no SQL Editor do seu projeto Supabase:
+-- Execute este script no SQL Editor (pode repetir sem risco) do seu projeto Supabase:
 --   Dashboard -> SQL Editor -> New query -> Colar e clicar em Run.
 --
 -- O que ele faz:
@@ -51,9 +51,9 @@ end;
 $$;
 
 create or replace function public.sync_taf_payload(
-  p_taf_history jsonb default '[]'::jsonb,
-  p_taf_training_status jsonb default '{}'::jsonb,
-  p_taf_app_data jsonb default '{}'::jsonb
+  p_taf_history jsonb default null,
+  p_taf_training_status jsonb default null,
+  p_taf_app_data jsonb default null
 )
 returns jsonb
 language plpgsql
@@ -69,11 +69,21 @@ begin
     raise exception 'Usuário não autenticado.' using errcode = '42501';
   end if;
 
-  v_patch := jsonb_build_object(
-    'tafHistory', coalesce(p_taf_history, '[]'::jsonb),
-    'tafTrainingStatus', coalesce(p_taf_training_status, '{}'::jsonb),
-    'tafAppData', coalesce(p_taf_app_data, '{}'::jsonb)
-  );
+  -- Formato errado é recusado: gravá-lo quebraria o site e o app.
+  if (p_taf_history is not null and jsonb_typeof(p_taf_history) <> 'array')
+    or (p_taf_training_status is not null and jsonb_typeof(p_taf_training_status) <> 'object')
+    or (p_taf_app_data is not null and jsonb_typeof(p_taf_app_data) <> 'object') then
+    raise exception 'Formato de dados inválido.' using errcode = '22023';
+  end if;
+
+  -- Parâmetro ausente (null) mantém o valor já gravado.
+  v_patch := '{}'::jsonb
+    || case when p_taf_history is null then '{}'::jsonb
+            else jsonb_build_object('tafHistory', p_taf_history) end
+    || case when p_taf_training_status is null then '{}'::jsonb
+            else jsonb_build_object('tafTrainingStatus', p_taf_training_status) end
+    || case when p_taf_app_data is null then '{}'::jsonb
+            else jsonb_build_object('tafAppData', p_taf_app_data) end;
 
   insert into public.profiles (id, full_data, updated_at)
   values (v_user_id, v_patch, now())
@@ -90,8 +100,8 @@ begin
 end;
 $$;
 
-revoke all on function public.get_taf_sync_payload() from public;
+revoke all on function public.get_taf_sync_payload() from public, anon;
 grant execute on function public.get_taf_sync_payload() to authenticated;
 
-revoke all on function public.sync_taf_payload(jsonb, jsonb, jsonb) from public;
+revoke all on function public.sync_taf_payload(jsonb, jsonb, jsonb) from public, anon;
 grant execute on function public.sync_taf_payload(jsonb, jsonb, jsonb) to authenticated;

@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   ArrowUpRight,
   CalendarClock,
@@ -6,9 +6,10 @@ import {
   Circle,
   Dumbbell,
   Play,
-  X,
 } from 'lucide-react';
-import trackHeroImg from '../assets/images/prf_track_hero_1795657967063.jpg';
+import trackHeroImg from '../assets/images/prf_track_hero.webp';
+import { NoticeCard } from '../components/Dialogs';
+import { Field, INPUT_CLASS, Sheet, VdotSheet } from '../components/Sheet';
 import {
   ActionButton,
   LinearProgressBar,
@@ -16,27 +17,20 @@ import {
   SegmentedControl,
 } from '../components/UiKit';
 import { parseRunWorkoutSteps } from '../domain/runStepParser';
+import { avaliarTaf, resumoAvaliacao, TAF_MIN_TOTAL } from '../domain/prfTafScoring';
+import { CYCLE_LABELS, strengthCycleWeek } from '../domain/strengthCoach';
 import { analyzeNextPointGain, READINESS_OPTIONS } from '../domain/tafCoachEngine';
 import type {
   PlannedDaySlot,
   ReadinessLevel,
   RunWorkout,
   TafAppState,
+  TafSimulado,
   WeeklySplitPreset,
   WorkoutTemplate,
 } from '../domain/types';
 import { pacesForVdot } from '../domain/vdotCalculator';
-import { formatLocalIsoDate, WEEKLY_SPLIT_OPTIONS } from '../domain/weeklyPlannerEngine';
-
-const TIME_SLOTS: [number, string][] = [
-  [360, '06:00'],
-  [390, '06:30'],
-  [450, '07:30'],
-  [720, '12:00'],
-  [1050, '17:30'],
-  [1110, '18:30'],
-  [1170, '19:30'],
-];
+import { addDaysIso, daysBetween, WEEKLY_SPLIT_OPTIONS, type ExamPlan } from '../domain/weeklyPlannerEngine';
 
 function slotTag(slot: PlannedDaySlot): string {
   switch (slot.type) {
@@ -54,6 +48,8 @@ function slotTag(slot: PlannedDaySlot): string {
       return 'BASE';
     case 'ESPECIFICO_TAF':
       return 'TAF';
+    case 'PROVA':
+      return 'PROVA';
     default:
       return 'OFF';
   }
@@ -79,8 +75,23 @@ function formatIsoShortBr(iso: string | null | undefined): string | null {
   return `${match[3]}/${match[2]}`;
 }
 
+const WEEK_KEYS = ['seg', 'ter', 'qua', 'qui', 'sex', 'sab', 'dom'];
+
 export function HojeScreen({
   state,
+  todayIso,
+  examPlan,
+  comeback,
+  daysSinceRunTest,
+  latestSimulado,
+  nextPendingRun,
+  isTodayRunHard,
+  previewTemplate,
+  onSetExamDate,
+  onSwapEasy,
+  onApplyVdot,
+  onVdotTest,
+  onDismissComeback,
   isDoneToday,
   todayDayKey,
   todayReadiness,
@@ -96,6 +107,19 @@ export function HojeScreen({
   onNavigateToTaf,
 }: {
   state: TafAppState;
+  todayIso: string;
+  examPlan: ExamPlan | null;
+  comeback: { daysOff: number; suggestedVdot: number } | null;
+  daysSinceRunTest: number | null;
+  latestSimulado: TafSimulado | null;
+  nextPendingRun: RunWorkout | null;
+  isTodayRunHard: boolean;
+  previewTemplate: (tpl: WorkoutTemplate) => WorkoutTemplate;
+  onSetExamDate: (iso: string | null) => void;
+  onSwapEasy: (runId: string, easy: boolean) => void;
+  onApplyVdot: (vdot: number) => void;
+  onVdotTest: (distanceMeters: number, timeSeconds: number) => number;
+  onDismissComeback: () => void;
   isDoneToday: boolean;
   todayDayKey: string;
   todayReadiness: ReadinessLevel;
@@ -112,6 +136,14 @@ export function HojeScreen({
 }) {
   const [selectedDayKey, setSelectedDayKey] = useState(todayDayKey);
   const [showSplitModal, setShowSplitModal] = useState(false);
+  const [showVdotModal, setShowVdotModal] = useState(false);
+  useEffect(() => setSelectedDayKey(todayDayKey), [todayDayKey]);
+
+  const isoOfDay = (dayKey: string) =>
+    addDaysIso(todayIso, WEEK_KEYS.indexOf(dayKey) - WEEK_KEYS.indexOf(todayDayKey));
+  const strengthDoneOn = (dayKey: string) =>
+    state.strengthHistory.some((s) => s.dateIso === isoOfDay(dayKey));
+  const daysToExam = state.examDate ? daysBetween(todayIso, state.examDate) : null;
 
   const selectedSlot = weeklyPlan.find((s) => s.dayKey === selectedDayKey) ?? weeklyPlan[0];
   const todaySlot = weeklyPlan.find((s) => s.dayKey === todayDayKey) ?? weeklyPlan[0];
@@ -123,6 +155,8 @@ export function HojeScreen({
   const runPct = Math.round((completedRuns / totalRuns) * 100);
 
   const bestScore = state.tafHistory.reduce((max, s) => Math.max(max, s.totalPts), 0);
+  const latestScore = latestSimulado?.totalPts ?? 0;
+  const isApto = latestSimulado ? avaliarTaf(latestSimulado).apto : false;
   const paces = useMemo(() => pacesForVdot(state.vdot), [state.vdot]);
   const gapInsight = analyzeNextPointGain(state.tafHistory);
   const currentSplitLabel =
@@ -136,6 +170,7 @@ export function HojeScreen({
   const linkedTemplate = selectedSlot?.linkedTemplateId
     ? state.strengthTemplates.find((t) => t.id === selectedSlot.linkedTemplateId) ?? null
     : null;
+  const linkedPreview = linkedTemplate ? previewTemplate(linkedTemplate) : null;
 
   const todayLinkedRun = todaySlot?.linkedRunId
     ? state.runWorkouts.find((r) => r.id === todaySlot.linkedRunId) ?? null
@@ -144,7 +179,6 @@ export function HojeScreen({
     ? state.strengthTemplates.find((t) => t.id === todaySlot.linkedTemplateId) ?? null
     : null;
 
-  const todayIso = useMemo(() => formatLocalIsoDate(new Date()), []);
   const runCompletedToday = useMemo(
     () =>
       state.runWorkouts.find(
@@ -159,10 +193,6 @@ export function HojeScreen({
       (todayLinkedRun.status === 'FEITO' || todayLinkedRun.status === 'PARCIAL')
   );
   const isTodayMissionDone = todayLinkedRun ? todayRunDone : isDoneToday;
-  const nextPendingRun = useMemo(
-    () => state.runWorkouts.find((r) => r.status === 'PENDENTE') ?? null,
-    [state.runWorkouts]
-  );
 
   const parsedSteps = useMemo(
     () => (linkedRun ? parseRunWorkoutSteps(linkedRun, paces) : []),
@@ -175,11 +205,45 @@ export function HojeScreen({
 
   return (
     <div className="space-y-6">
+      {daysToExam !== null && daysToExam < 0 && (
+        <NoticeCard
+          title="A data da prova já passou"
+          actions={[
+            { label: 'Definir nova data', onClick: () => setShowSplitModal(true), primary: true },
+            { label: 'Remover data', onClick: () => onSetExamDate(null) },
+          ]}
+        >
+          O plano voltou à sequência normal das semanas.
+        </NoticeCard>
+      )}
+      {comeback && (
+        <NoticeCard
+          title={`${comeback.daysOff} dias sem corrida registrada`}
+          actions={[
+            ...(comeback.suggestedVdot < state.vdot
+              ? [{ label: `Usar VDOT ${comeback.suggestedVdot}`, onClick: () => onApplyVdot(comeback.suggestedVdot), primary: true }]
+              : []),
+            { label: 'Já estou treinando', onClick: onDismissComeback },
+          ]}
+        >
+          Os próximos treinos viraram corridas leves, para voltar sem lesão.
+          {comeback.suggestedVdot < state.vdot &&
+            ` A perda estimada leva seu VDOT de ${state.vdot} para ${comeback.suggestedVdot}.`}
+        </NoticeCard>
+      )}
+      {!comeback && (daysSinceRunTest === null || daysSinceRunTest > 35) && (
+        <NoticeCard
+          title={daysSinceRunTest === null ? 'Faça um teste de 12 minutos' : `Último teste de corrida há ${daysSinceRunTest} dias`}
+          actions={[{ label: 'Lançar teste', onClick: () => setShowVdotModal(true), primary: true }]}
+        >
+          Os ritmos usam o VDOT {state.vdot}. Um teste a cada 4 ou 5 semanas mantém os treinos no seu nível.
+        </NoticeCard>
+      )}
       {/* Editorial Photographic Hero Stage: Today's Mission + Live Scoreboard */}
       <section className="relative rounded-[6px] overflow-hidden bg-[#0E0E12] border border-[#26262E] text-[#F5F4EF]">
         <img
           src={trackHeroImg}
-          alt="Pista oficial de atletismo ao amanhecer"
+          alt=""
           referrerPolicy="no-referrer"
           className="absolute inset-0 w-full h-full object-cover object-center opacity-55"
         />
@@ -207,7 +271,7 @@ export function HojeScreen({
                     : [
                         'MISSÃO DE HOJE',
                         todaySlot?.shortLabel ?? 'HOJE',
-                        todaySlot?.isRescheduled ? 'SEQUÊNCIA PRESERVADA' : slotTag(todaySlot),
+                        todaySlot?.isRescheduled ? 'REAGENDADO' : slotTag(todaySlot),
                         todaySlot && todaySlot.estimatedMin > 0
                           ? `~${todaySlot.estimatedMin} MIN`
                           : 'RECUPERAÇÃO',
@@ -219,7 +283,7 @@ export function HojeScreen({
               <button
                 type="button"
                 onClick={() => setShowSplitModal(true)}
-                className="min-h-[34px] px-2.5 rounded-[4px] bg-black/50 hover:bg-black/75 border border-white/15 text-[11px] font-mono text-[#F5F4EF] inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+                className="min-h-[44px] px-2.5 rounded-[4px] bg-black/50 hover:bg-black/75 border border-white/15 text-[11px] font-mono text-[#F5F4EF] inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
               >
                 <CalendarClock className="w-3.5 h-3.5 text-[#EAB308]" />
                 <span>{currentSplitLabel}</span>
@@ -227,6 +291,17 @@ export function HojeScreen({
                 <span>{formatStartMin(state.preferredTrainingStartMin)}</span>
               </button>
             </div>
+
+            {daysToExam !== null && daysToExam >= 0 && (
+              <p className="text-sm font-semibold text-[#F5F4EF]">
+                {daysToExam === 0 ? 'A prova é hoje.' : `Faltam ${daysToExam} dias para a prova.`}
+                {examPlan && examPlan.dropped.length > 0 && (
+                  <span className="block text-xs font-normal text-[#C4C4CC] mt-0.5">
+                    Plano encurtado: {examPlan.weeks.length} de {examPlan.weeks.length + examPlan.dropped.length} semanas cabem até lá.
+                  </span>
+                )}
+              </p>
+            )}
 
             {isTodayMissionDone ? (
               <div className="space-y-3">
@@ -273,7 +348,7 @@ export function HojeScreen({
                     className="min-h-[44px] px-4 rounded-[4px] border bg-[#15803D]/25 border-[#22C55E]/60 text-[#86EFAC] text-xs font-mono font-bold uppercase tracking-[0.06em] inline-flex items-center gap-2 cursor-pointer transition-colors"
                   >
                     <CheckCircle2 className="w-4 h-4 text-[#22C55E]" />
-                    <span>Concluído Hoje</span>
+                    <span>Desfazer</span>
                   </button>
 
                   {editableTodayRun ? (
@@ -312,22 +387,31 @@ export function HojeScreen({
                   {todayLinkedRun ? (
                     <>
                       <ActionButton
-                        text="Iniciar Corrida Guiada"
+                        text="Iniciar corrida guiada"
                         icon={<Play className="w-4 h-4 fill-current" />}
                         onClick={() => onStartGuidedRun(todayLinkedRun)}
                       />
+                      {(todayReadiness === 'CANSADO' && isTodayRunHard) || todayLinkedRun.adaptation ? (
+                        <button
+                          type="button"
+                          onClick={() => onSwapEasy(todayLinkedRun.id, !todayLinkedRun.adaptation)}
+                          className="min-h-[44px] px-4 rounded-[4px] bg-white/10 border border-[#EAB308]/60 text-xs font-semibold text-[#F5F4EF] cursor-pointer"
+                        >
+                          {todayLinkedRun.adaptation ? 'Voltar ao treino original' : 'Trocar por corrida leve'}
+                        </button>
+                      ) : null}
                       <button
                         type="button"
                         onClick={() => onOpenRunWorkout(todayLinkedRun)}
                         className="min-h-[44px] px-4 rounded-[4px] bg-white/10 hover:bg-white/15 border border-white/20 text-xs font-semibold text-[#F5F4EF] inline-flex items-center gap-2 cursor-pointer transition-colors"
                       >
-                        <span>Ver prescrição no plano</span>
+                        <span>Ver no plano</span>
                         <ArrowUpRight className="w-4 h-4" />
                       </button>
                     </>
                   ) : todayLinkedTemplate ? (
                     <ActionButton
-                      text="Iniciar Treino de Força"
+                      text="Iniciar treino de força"
                       icon={<Dumbbell className="w-4 h-4" />}
                       onClick={() => onStartStrengthWorkout(todayLinkedTemplate)}
                     />
@@ -345,7 +429,7 @@ export function HojeScreen({
                     className="min-h-[44px] px-4 rounded-[4px] border bg-black/45 hover:bg-black/70 border-white/20 text-[#F5F4EF] text-xs font-mono font-bold uppercase tracking-[0.06em] inline-flex items-center gap-2 cursor-pointer transition-colors"
                   >
                     <Circle className="w-4 h-4 text-[#A1A1AA]" />
-                    <span>Marcar Dia Feito</span>
+                    <span>Marcar como feito</span>
                   </button>
                 </div>
               </>
@@ -360,23 +444,28 @@ export function HojeScreen({
               className="w-full text-left group cursor-pointer space-y-1.5"
             >
               <div className="flex items-center justify-between text-[11px] font-mono uppercase tracking-[0.08em] text-[#A1A1AA]">
-                <span>Recorde TAF</span>
+                <span>Último simulado</span>
                 <ArrowUpRight className="w-3.5 h-3.5 text-[#EAB308] opacity-75 group-hover:opacity-100" />
               </div>
               <div className="flex items-baseline gap-1.5">
                 <span className="font-display text-4xl sm:text-5xl font-extrabold text-[#F5F4EF] leading-none tabular-nums">
-                  {bestScore.toFixed(1)}
+                  {latestSimulado ? latestScore.toFixed(1).replace('.', ',') : '—'}
                 </span>
                 <span className="font-mono text-xs text-[#8A8A96]">/ 25</span>
               </div>
               <LinearProgressBar
-                value={bestScore}
+                value={latestScore}
                 max={25}
-                cutoff={12}
-                barColor={bestScore >= 12 ? '#22C55E' : '#EAB308'}
+                cutoff={TAF_MIN_TOTAL}
+                barColor={isApto ? '#22C55E' : '#EAB308'}
                 heightClass="h-1"
                 onDarkSurface
               />
+              <p className="text-xs text-[#C4C4CC]">
+                {latestSimulado
+                  ? `${resumoAvaliacao(latestSimulado)} · recorde ${bestScore.toFixed(1).replace('.', ',')}`
+                  : 'Faça um simulado para saber se já passa.'}
+              </p>
             </button>
 
             <div className="border-t border-white/10 pt-4 grid grid-cols-2 gap-4">
@@ -418,21 +507,21 @@ export function HojeScreen({
       <section className="space-y-3">
         <div className="flex items-end justify-between gap-3">
           <div>
-            <MetadataLine items={['ROTEIRO DA SEMANA', 'SEQUÊNCIA Q1 → Q2 → Q3']} />
+            <MetadataLine items={['SEMANA ATUAL']} />
             <h2 className="font-display text-2xl sm:text-3xl font-extrabold uppercase tracking-[0.02em] text-[#111114] dark:text-[#F5F4EF] mt-0.5">
-              Pista Semanal de Treinos
+              Treinos da semana
             </h2>
           </div>
-          <span className="font-mono text-xs text-[#6B6B76] dark:text-[#8A8A96] hidden sm:inline">
-            Selecione um dia para inspecionar os blocos
-          </span>
         </div>
 
         <div className="flex overflow-x-auto gap-2 pb-1 snap-x snap-mandatory">
           {weeklyPlan.map((slot) => {
             const isSelected = slot.dayKey === selectedSlot?.dayKey;
             const isToday = slot.dayKey === todayDayKey;
-            const isDone = slot.runStatus === 'FEITO' || slot.runStatus === 'PARCIAL';
+            const isDone =
+              slot.runStatus === 'FEITO' ||
+              slot.runStatus === 'PARCIAL' ||
+              (Boolean(slot.linkedTemplateId) && strengthDoneOn(slot.dayKey));
             return (
               <button
                 key={slot.dayKey}
@@ -456,7 +545,7 @@ export function HojeScreen({
                       isSelected
                         ? 'text-[#EAB308]'
                         : isToday
-                          ? 'text-[#CA8A04] dark:text-[#EAB308]'
+                          ? 'text-[#8F6204] dark:text-[#EAB308]'
                           : 'text-[#111114] dark:text-[#F5F4EF]'
                     }`}
                   >
@@ -495,7 +584,7 @@ export function HojeScreen({
                         ? `~${slot.estimatedMin}m`
                         : 'Descanso'}
                     {isToday ? ' · HOJE' : ''}
-                    {slot.runStatus === 'FEITO' ? ' · OK' : ''}
+                    {isDone ? ' · feito' : slot.runStatus === 'PULADO' ? ' · pulado' : ''}
                   </p>
                 </div>
               </button>
@@ -520,7 +609,7 @@ export function HojeScreen({
                         ? `~${selectedSlot.estimatedMin} MIN`
                         : 'RECUPERAÇÃO ATIVA',
                     selectedSlot.dayKey === todayDayKey ? 'SESSÃO DE HOJE' : null,
-                    selectedSlot.isRescheduled ? 'SEQUÊNCIA PRESERVADA' : null,
+                    selectedSlot.isRescheduled ? 'REAGENDADO' : null,
                     selectedSlot.runStatus === 'FEITO'
                       ? 'CONCLUÍDO'
                       : selectedSlot.runStatus === 'PARCIAL'
@@ -546,9 +635,9 @@ export function HojeScreen({
               <div className="space-y-2.5">
                 <div className="flex items-center justify-between text-xs font-mono">
                   <span className="uppercase tracking-[0.06em] font-semibold text-[#111114] dark:text-[#F5F4EF]">
-                    Estrutura da sessão ({parsedSteps.length} blocos)
+                    Estrutura da sessão ({parsedSteps.length} {parsedSteps.length === 1 ? 'bloco' : 'blocos'})
                   </span>
-                  <span className="text-[#CA8A04] dark:text-[#EAB308]">VDOT {state.vdot}</span>
+                  <span className="text-[#8F6204] dark:text-[#EAB308]">VDOT {state.vdot}</span>
                 </div>
                 <div className="divide-y divide-[#E4E0D7] dark:divide-[#202028] max-h-60 overflow-y-auto pr-1">
                   {parsedSteps.slice(0, 8).map((step) => (
@@ -557,7 +646,7 @@ export function HojeScreen({
                       className="py-2.5 flex items-center justify-between gap-3 text-xs"
                     >
                       <div className="min-w-0">
-                        <span className="font-mono text-[#8A8A96] mr-2">
+                        <span className="font-mono text-[#6B6B76] dark:text-[#8A8A96] mr-2">
                           {String(step.index + 1).padStart(2, '0')}
                         </span>
                         <span className="font-semibold text-[#111114] dark:text-[#F5F4EF]">
@@ -574,31 +663,36 @@ export function HojeScreen({
                   ))}
                   {parsedSteps.length > 8 && (
                     <p className="pt-2.5 text-xs font-mono text-[#6B6B76] dark:text-[#8A8A96]">
-                      + {parsedSteps.length - 8} blocos adicionais no modo guiado por voz.
+                      + {parsedSteps.length - 8} no treino guiado.
                     </p>
                   )}
                 </div>
               </div>
             )}
 
-            {linkedTemplate && (
+            {linkedPreview && (
               <div className="space-y-2.5">
                 <div className="flex items-center justify-between text-xs font-mono">
                   <span className="uppercase tracking-[0.06em] font-semibold text-[#111114] dark:text-[#F5F4EF]">
-                    Exercícios planejados ({linkedTemplate.exercises.length})
+                    Exercícios ({linkedPreview.exercises.length})
                   </span>
                   <span className="text-[#6B6B76] dark:text-[#8A8A96]">
-                    {linkedTemplate.targetTest}
+                    {linkedPreview.targetTest}
                   </span>
                 </div>
+                {!linkedPreview.customized && (
+                  <p className="text-xs text-[#6B6B76] dark:text-[#8A8A96]">
+                    {CYCLE_LABELS[strengthCycleWeek(new Date())]}. Séries ajustadas à sua barra e à energia de hoje.
+                  </p>
+                )}
                 <div className="divide-y divide-[#E4E0D7] dark:divide-[#202028]">
-                  {linkedTemplate.exercises.map((ex, idx) => (
+                  {linkedPreview.exercises.map((ex, idx) => (
                     <div
                       key={ex.id}
                       className="py-2.5 flex items-center justify-between gap-3 text-xs"
                     >
                       <span className="font-medium text-[#111114] dark:text-[#F5F4EF] truncate">
-                        <span className="font-mono text-[#8A8A96] mr-2">
+                        <span className="font-mono text-[#6B6B76] dark:text-[#8A8A96] mr-2">
                           {String(idx + 1).padStart(2, '0')}
                         </span>
                         {ex.name}
@@ -634,7 +728,7 @@ export function HojeScreen({
                         className="w-full"
                       />
                       <ActionButton
-                        text="Refazer com Voz"
+                        text="Refazer com voz"
                         variant="secondary"
                         icon={<Play className="w-3.5 h-3.5 fill-current" />}
                         onClick={() => onStartGuidedRun(linkedRun)}
@@ -645,7 +739,7 @@ export function HojeScreen({
                 ) : (
                   <div className="flex flex-col gap-2.5">
                     <ActionButton
-                      text="Iniciar Corrida Guiada por Voz"
+                      text="Iniciar corrida guiada por voz"
                       icon={<Play className="w-4 h-4 fill-current" />}
                       onClick={() => onStartGuidedRun(linkedRun)}
                       className="w-full"
@@ -660,7 +754,7 @@ export function HojeScreen({
                 )
               ) : linkedTemplate ? (
                 <ActionButton
-                  text="Iniciar Treino de Força"
+                  text="Iniciar treino de força"
                   icon={<Dumbbell className="w-4 h-4" />}
                   onClick={() => onStartStrengthWorkout(linkedTemplate)}
                   className="w-full"
@@ -691,7 +785,7 @@ export function HojeScreen({
             <div className="space-y-1">
               <MetadataLine items={['PRONTIDÃO DIÁRIA']} />
               <h3 className="font-display text-2xl font-extrabold uppercase text-[#111114] dark:text-[#F5F4EF]">
-                Nível de Energia Hoje
+                Energia de hoje
               </h3>
               <p className="text-xs text-[#6B6B76] dark:text-[#8A8A96] leading-relaxed">
                 {readinessInfo.shortTip}
@@ -714,9 +808,9 @@ export function HojeScreen({
               <button
                 type="button"
                 onClick={onNavigateToTaf}
-                className="inline-flex items-center gap-1.5 text-xs font-mono font-bold uppercase tracking-[0.06em] text-[#EAB308] hover:underline pt-1 cursor-pointer"
+                className="min-h-[44px] inline-flex items-center gap-1.5 text-xs font-mono font-bold uppercase tracking-[0.06em] text-[#EAB308] hover:underline pt-1 cursor-pointer"
               >
-                <span>Abrir boletim TAF</span>
+                <span>Ver simulados</span>
                 <ArrowUpRight className="w-3.5 h-3.5" />
               </button>
             </section>
@@ -724,78 +818,70 @@ export function HojeScreen({
         </aside>
       </div>
 
-      {/* Modal Divisão Semanal + Horário */}
       {showSplitModal && (
-        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
-          <div className="w-full max-w-md bg-white dark:bg-[#121216] border border-[#D6D2C7] dark:border-[#26262E] rounded-t-[6px] sm:rounded-[6px] p-5 sm:p-6 space-y-5 safe-bottom max-h-[88dvh] overflow-y-auto shadow-2xl">
-            <div className="sm:hidden w-10 h-1 rounded-full bg-[#D6D2C7] dark:bg-[#2E2E38] mx-auto -mt-1 mb-1" />
-            <div className="flex items-start justify-between gap-3">
-              <div>
-                <MetadataLine items={['CONFIGURAÇÃO SEMANAL']} />
-                <h3 className="font-display text-3xl font-extrabold uppercase text-[#111114] dark:text-[#F5F4EF] mt-1">
-                  Dias de Corrida e Horário
-                </h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowSplitModal(false)}
-                aria-label="Fechar"
-                className="min-w-[44px] min-h-[44px] rounded-[4px] border border-[#D6D2C7] dark:border-[#26262E] bg-[#F3F1EC] dark:bg-[#1A1A20] flex items-center justify-center text-[#6B6B76] dark:text-[#8A8A96] hover:text-[#111114] dark:hover:text-[#F5F4EF] cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
+        <Sheet title="Prova, dias e horário" onClose={() => setShowSplitModal(false)}>
+          <Field
+            label="Data da prova do TAF"
+            type="date"
+            min={todayIso}
+            value={state.examDate ?? ''}
+            onChange={(e) => onSetExamDate(e.target.value || null)}
+            hint={
+              examPlan
+                ? examPlan.dropped.length > 0
+                  ? `${examPlan.weeksLeft} semanas até lá: o plano usa as mais importantes e termina com o descanso antes da prova.`
+                  : `${examPlan.weeksLeft} semanas até lá: o plano cabe inteiro${examPlan.spare > 0 ? `, com ${examPlan.spare} de manutenção` : ''}.`
+                : 'Se ainda não há edital, use uma data estimada ou deixe em branco.'
+            }
+          />
+          {state.examDate && (
+            <ActionButton text="Remover data" variant="secondary" onClick={() => onSetExamDate(null)} className="w-full" />
+          )}
 
-            <div className="space-y-2">
-              {WEEKLY_SPLIT_OPTIONS.map((opt) => {
-                const selected = opt.key === state.weeklySplitPreset;
-                return (
-                  <button
-                    key={opt.key}
-                    type="button"
-                    onClick={() => {
-                      onSelectSplitPreset(opt.key);
-                      setShowSplitModal(false);
-                    }}
-                    className={`w-full min-h-[46px] px-4 rounded-[4px] flex items-center justify-between text-sm font-semibold border transition-colors cursor-pointer ${
-                      selected
-                        ? 'bg-[#EAB308] border-[#CA8A04] text-[#0A0A0C]'
-                        : 'bg-[#F3F1EC] dark:bg-[#1A1A20] border-[#D6D2C7] dark:border-[#26262E] text-[#111114] dark:text-[#F5F4EF] hover:border-[#111114]/40 dark:hover:border-[#444452]'
-                    }`}
-                  >
-                    <span>{opt.label}</span>
-                    {selected && <CheckCircle2 className="w-4 h-4 text-[#0A0A0C]" />}
-                  </button>
-                );
-              })}
-            </div>
-
-            <div className="pt-4 border-t border-[#E4E0D7] dark:border-[#26262E] space-y-3">
-              <h4 className="text-xs font-mono uppercase tracking-[0.06em] font-bold text-[#111114] dark:text-[#F5F4EF]">
-                Horário preferencial de treino
-              </h4>
-              <div className="grid grid-cols-4 gap-2">
-                {TIME_SLOTS.map(([min, label]) => {
-                  const selected = state.preferredTrainingStartMin === min;
-                  return (
-                    <button
-                      key={min}
-                      type="button"
-                      onClick={() => onSelectTrainingStartMin(min)}
-                      className={`min-h-[42px] rounded-[4px] text-xs font-mono font-bold border transition-colors cursor-pointer tabular-nums ${
-                        selected
-                          ? 'bg-[#111114] dark:bg-[#EAB308] border-[#111114] dark:border-[#EAB308] text-[#F5F4EF] dark:text-[#0A0A0C]'
-                          : 'bg-[#F3F1EC] dark:bg-[#1A1A20] border-[#D6D2C7] dark:border-[#26262E] text-[#111114] dark:text-[#F5F4EF] hover:border-[#111114]/40'
-                      }`}
-                    >
-                      {label}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
+          <div className="space-y-2">
+            <h3 className="text-xs font-bold text-[#111114] dark:text-[#F5F4EF]">Dias de corrida</h3>
+            {WEEKLY_SPLIT_OPTIONS.map((opt) => {
+              const selected = opt.key === state.weeklySplitPreset;
+              return (
+                <button
+                  key={opt.key}
+                  type="button"
+                  aria-pressed={selected}
+                  onClick={() => onSelectSplitPreset(opt.key)}
+                  className={`w-full min-h-[46px] px-4 rounded-[4px] flex items-center justify-between text-sm font-semibold border cursor-pointer ${
+                    selected
+                      ? 'bg-[#EAB308] border-[#CA8A04] text-[#0A0A0C]'
+                      : 'bg-[#F3F1EC] dark:bg-[#1A1A20] border-[#D6D2C7] dark:border-[#26262E] text-[#111114] dark:text-[#F5F4EF]'
+                  }`}
+                >
+                  <span>{opt.label}</span>
+                  {selected && <CheckCircle2 className="w-4 h-4" />}
+                </button>
+              );
+            })}
           </div>
-        </div>
+
+          <div className="space-y-2">
+            <label htmlFor="training-time" className="text-xs font-bold text-[#111114] dark:text-[#F5F4EF] block">
+              Horário de treino
+            </label>
+            <input
+              id="training-time"
+              type="time"
+              value={formatStartMin(state.preferredTrainingStartMin)}
+              onChange={(e) => {
+                const [h, m] = e.target.value.split(':').map(Number);
+                if (Number.isFinite(h) && Number.isFinite(m)) onSelectTrainingStartMin(h * 60 + m);
+              }}
+              className={INPUT_CLASS}
+            />
+          </div>
+          <ActionButton text="Pronto" onClick={() => setShowSplitModal(false)} className="w-full" />
+        </Sheet>
+      )}
+
+      {showVdotModal && (
+        <VdotSheet currentVdot={state.vdot} onTest={onVdotTest} onClose={() => setShowVdotModal(false)} />
       )}
     </div>
   );
