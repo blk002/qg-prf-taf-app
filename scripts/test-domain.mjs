@@ -34,6 +34,7 @@ const modules = [
   'data/stateModel',
   'domain/exerciseSwaps',
   'domain/examForecast',
+  'domain/appVersion',
 ];
 
 try {
@@ -46,7 +47,7 @@ try {
     platform: 'node',
     logLevel: 'error',
   });
-  const [scoring, vdot, jd, parser, planner, guides, strength, coach, taf, evidence, live, model, swaps, forecast] = await Promise.all(
+  const [scoring, vdot, jd, parser, planner, guides, strength, coach, taf, evidence, live, model, swaps, forecast, appVersion] = await Promise.all(
     modules.map((m) => import(pathToFileURL(resolve(tmpDir, `${m}.js`)).href))
   );
 
@@ -875,6 +876,20 @@ try {
     assert.equal(f(flat).status, 'ABAIXO');
     assert.equal(f(flat).focus, 'Barra Fixa');
     assert.equal(forecast.forecastExam(three, 'feminino', '2026-12-30', 15).kind, 'FALTAM_SIMULADOS');
+  });
+
+  await test('atualização: só versão mais nova e do endereço oficial', () => {
+    const base = 'https://github.com/blk002/qg-prf-taf-app/releases/download/';
+    const rel = (tag, url) => ({ tag_name: tag, assets: [{ browser_download_url: url }] });
+    const ok = rel('v1.1.10', `${base}v1.1.10/qg-prf-taf.apk`);
+    assert.deepEqual(appVersion.readRelease(ok, 9), { version: '1.1.10', build: 10, url: `${base}v1.1.10/qg-prf-taf.apk` });
+    assert.equal(appVersion.readRelease(ok, 10), null);
+    assert.equal(appVersion.readRelease(ok, 11), null);
+    assert.equal(appVersion.readRelease(rel('v1.1.10', 'https://exemplo.com/x.apk'), 9), null);
+    assert.equal(appVersion.readRelease(rel('teste', `${base}x.apk`), 9), null);
+    for (const bad of [null, {}, { tag_name: 'v1.1.10' }, { tag_name: 'v1.1.10', assets: [null, {}] }]) {
+      assert.equal(appVersion.readRelease(bad, 1), null);
+    }
   });
 
   await test('SQL de sincronização: só usuário autenticado', () => {

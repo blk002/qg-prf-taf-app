@@ -6,6 +6,7 @@ import { askConfirm, DialogHost, NoticeCard, ResumeBar, showToast } from './comp
 import { AccountSyncModal, WorkspaceShell } from './components/UiKit';
 import { useTrainingReminders } from './data/usePWAInstall';
 import { installBackButton } from './data/native';
+import { useAppUpdate } from './data/useAppUpdate';
 import { useTafStore } from './data/useTafStore';
 import { avaliarTaf, findWeakestTest, parseDateToIso } from './domain/prfTafScoring';
 import type { ExerciseGuide, RunWorkout, WorkoutTemplate } from './domain/types';
@@ -36,6 +37,8 @@ const SECTION_TITLES: Record<AppTab, string> = {
 
 export function App() {
   const store = useTafStore();
+  const appUpdate = useAppUpdate();
+  const [updateDismissed, setUpdateDismissed] = useState(0);
   const [currentTab, setCurrentTab] = useState<AppTab>('HOJE');
   const [selectedRunWorkout, setSelectedRunWorkout] = useState<RunWorkout | null>(null);
   const [showAccountModal, setShowAccountModal] = useState(false);
@@ -274,6 +277,19 @@ export function App() {
             />
           )}
           {hasExamDraft && <ResumeBar label="Simulado em andamento" onResume={() => setIsGuidedExamActive(true)} />}
+          {appUpdate.update && appUpdate.update.build !== updateDismissed && (
+            <div className="mb-4">
+              <NoticeCard
+                title={`Nova versão disponível: ${appUpdate.update.version}`}
+                actions={[
+                  { label: 'Atualizar', onClick: appUpdate.download, primary: true },
+                  { label: 'Depois', onClick: () => setUpdateDismissed(appUpdate.update?.build ?? 0) },
+                ]}
+              >
+                O navegador baixa o arquivo. Quando terminar, abra e confirme a instalação. Seus dados continuam aqui.
+              </NoticeCard>
+            </div>
+          )}
           {store.storageError && (
             <div className="mb-4">
               <NoticeCard
@@ -424,6 +440,7 @@ export function App() {
       {showAppToolsModal && (
         <AppToolsModal
           state={store.state}
+          appUpdate={appUpdate}
           reminderEnabled={reminders.enabled}
           reminderSupported={reminders.isSupported}
           reminderPermission={reminders.permission}

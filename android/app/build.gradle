@@ -17,7 +17,7 @@ android {
             ignoreAssetsPattern '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
         }
     }
-    // Chave fixa opcional, vinda dos secrets do GitHub. Com ela o APK novo instala por cima do antigo.
+    // Chave fixa, vinda dos secrets do GitHub. Com ela o APK novo instala por cima do antigo.
     def fixedKeystore = System.getenv('ANDROID_KEYSTORE_FILE')
     if (fixedKeystore) {
         signingConfigs {
@@ -34,6 +34,7 @@ android {
             if (fixedKeystore) signingConfig signingConfigs.fixed
         }
         release {
+            if (fixedKeystore) signingConfig signingConfigs.fixed
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
         }

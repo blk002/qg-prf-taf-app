@@ -7,12 +7,14 @@ import {
   FileSpreadsheet,
   FileUp,
   Printer,
+  RefreshCw,
   Share,
   Smartphone,
   WifiOff,
 } from 'lucide-react';
 import { isNative, saveTextFile } from '../data/native';
 import type { BackupPreview } from '../data/stateModel';
+import type { useAppUpdate } from '../data/useAppUpdate';
 import { useOnlineStatus, usePWAInstall } from '../data/usePWAInstall';
 import { sortSimulados } from '../domain/prfTafScoring';
 import type { TafAppState } from '../domain/types';
@@ -194,8 +196,10 @@ export function AppToolsModal({
   onPreviewBackup,
   onApplyBackup,
   onClose,
+  appUpdate,
 }: {
   state: TafAppState;
+  appUpdate: ReturnType<typeof useAppUpdate>;
   reminderEnabled: boolean;
   reminderSupported: boolean;
   reminderPermission: string;
@@ -316,6 +320,28 @@ export function AppToolsModal({
             />
           )}
         </section>
+        )}
+
+        {isNative && (
+          <section className="rounded-[4px] bg-[#F3F1EC] dark:bg-[#1A1A20] border border-[#D6D2C7] dark:border-[#26262E] p-4 space-y-3">
+            <div>
+              <h3 className="text-sm font-bold text-[#111114] dark:text-[#F5F4EF]">Versão do app</h3>
+              <p className="text-xs text-[#6B6B76] dark:text-[#8A8A96] mt-0.5">
+                Instalada: <strong className="font-mono text-[#111114] dark:text-[#F5F4EF]">{appUpdate.installed ?? '...'}</strong>
+                {appUpdate.update && `. Disponível: ${appUpdate.update.version}`}
+              </p>
+            </div>
+            <ActionButton
+              text={appUpdate.update ? `Atualizar para ${appUpdate.update.version}` : 'Procurar atualização'}
+              variant={appUpdate.update ? undefined : 'secondary'}
+              icon={appUpdate.update ? <Download className="w-4 h-4" /> : <RefreshCw className="w-4 h-4" />}
+              onClick={async () => {
+                if (appUpdate.update) appUpdate.download();
+                else setFeedback(await appUpdate.check());
+              }}
+              className="w-full"
+            />
+          </section>
         )}
 
         {/* Section 2: Training Reminders */}

@@ -12,17 +12,17 @@ Aplicativo de preparação física para o **TAF da Polícia Rodoviária Federal 
 ---
 
 ## Como gerar o APK automaticamente no GitHub
-A cada push na branch `main`, o workflow `.github/workflows/build-apk.yml` compila o frontend e gera o arquivo `app-debug.apk`:
+A cada push na branch `main`, o workflow `.github/workflows/build-apk.yml` testa, gera o APK assinado e publica em **Releases**:
 
 1. No repositório do GitHub, vá em **Settings → Secrets and variables → Actions → New repository secret** e adicione:
    - `VITE_SUPABASE_URL` — mesma URL do Supabase usada no site do QG da PRF
    - `VITE_SUPABASE_ANON_KEY` — mesma Anon Key usada no site do QG da PRF
-2. Após qualquer alteração enviada para `main`, abra a aba **Actions** → último workflow **Build Android APK** → baixe o artifact **`qg-prf-taf-apk`**.
+2. O APK mais novo fica sempre em <https://github.com/blk002/qg-prf-taf-app/releases/latest/download/qg-prf-taf.apk>. O app instalado avisa quando há versão nova.
 
 O workflow roda `npm test` antes de gerar o APK.
 
-### Assinatura fixa (opcional, recomendada)
-Sem uma chave fixa, cada APK sai com uma assinatura diferente e o Android exige desinstalar o anterior. Para evitar isso, crie uma keystore e cadastre os secrets `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` e `ANDROID_KEY_PASSWORD`. Guarde uma cópia da keystore fora do GitHub.
+### Assinatura fixa
+O APK é assinado com uma chave fixa, guardada nos secrets `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` e `ANDROID_KEY_PASSWORD`. Sem ela o workflow para. Guarde uma cópia da chave e da senha fora do GitHub: se elas se perderem, as próximas versões não instalam por cima.
 
 ---
 

@@ -6,9 +6,15 @@ on:
       - main
   workflow_dispatch:
 
+concurrency:
+  group: build-apk
+  cancel-in-progress: false
+
 jobs:
   build-apk:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout repository
@@ -58,19 +64,19 @@ jobs:
       - name: Sync Capacitor Android
         run: npx cap sync android
 
-      # Opcional: só roda se a chave de assinatura estiver nos secrets do repositório.
+      # Sem a chave fixa o APK não instala por cima do anterior: melhor parar do que publicar.
       - name: Prepare signing key
         env:
           KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
-          if [ -n "$KEYSTORE_BASE64" ]; then
-            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/taf.keystore"
-            echo "ANDROID_KEYSTORE_FILE=$RUNNER_TEMP/taf.keystore" >> "$GITHUB_ENV"
-          else
-            echo "::warning::Sem chave fixa: este APK não instala por cima do anterior."
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "::error::Falta o secret ANDROID_KEYSTORE_BASE64." >&2
+            exit 1
           fi
+          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/taf.keystore"
+          echo "ANDROID_KEYSTORE_FILE=$RUNNER_TEMP/taf.keystore" >> "$GITHUB_ENV"
 
-      - name: Build Debug APK
+      - name: Build APK
         working-directory: android
         env:
           APP_VERSION_CODE: ${{ github.run_number }}
@@ -80,12 +86,23 @@ jobs:
         run: |
           sed -i 's/\r$//' gradlew
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon
+          ./gradlew assembleRelease --no-daemon
+          cp app/build/outputs/apk/release/app-release.apk ../qg-prf-taf.apk
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v7
         with:
           name: qg-prf-taf-apk
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          path: qg-prf-taf.apk
           if-no-files-found: error
           retention-days: 30
+
+      # O app procura a última versão publicada aqui.
+      - name: Publish release
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: v1.1.${{ github.run_number }}
+        run: |
+          gh release create "$VERSION" qg-prf-taf.apk --target "$GITHUB_SHA" --latest \
+            --title "QG da PRF TAF $VERSION" --notes "Baixe o arquivo qg-prf-taf.apk e instale no Android."
