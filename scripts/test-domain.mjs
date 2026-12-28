@@ -29,6 +29,7 @@ const modules = [
   'domain/strengthModels',
   'domain/strengthCoach',
   'domain/tafCoachEngine',
+  'domain/trainingEvidence',
   'domain/liveTimers',
   'data/stateModel',
 ];
@@ -43,7 +44,7 @@ try {
     platform: 'node',
     logLevel: 'error',
   });
-  const [scoring, vdot, jd, parser, planner, guides, strength, coach, taf, live, model] = await Promise.all(
+  const [scoring, vdot, jd, parser, planner, guides, strength, coach, taf, evidence, live, model] = await Promise.all(
     modules.map((m) => import(pathToFileURL(resolve(tmpDir, `${m}.js`)).href))
   );
 
@@ -313,19 +314,105 @@ try {
   await test('todo exercício tem guia próprio', () => {
     const known = new Set(guides.ExerciseGuides.all().map((g) => g.exerciseId));
     const used = templates.flatMap((t) => t.exercises.map((e) => e.id));
-    for (const id of [...used, 'barra_negativa', 'barra_assistida', 'barra_isometria']) assert.ok(known.has(id), id);
+    for (const id of [...used, 'barra_negativa', 'barra_assistida', 'barra_isometria', 'abdominal_ritmo']) assert.ok(known.has(id), id);
     assert.ok(used.includes('abdominal_prf') && !used.includes('abdominal_remador'));
   });
 
   await test('barra se adapta ao nível e ao sexo', () => {
     const ids = (c) => coach.adaptTemplate(barA, c).exercises.map((e) => e.id);
     assert.ok(ids(ctx({ tafHistory: [sim(1, '01/12/2026', { barra: 0 })] })).includes('barra_negativa'));
-    const target = coach.adaptTemplate(barA, ctx({ tafHistory: [sim(1, '01/12/2026', { barra: 10 })] })).exercises[0];
+    const target = coach.adaptTemplate(barA, ctx({ tafHistory: [sim(1, '01/12/2026', { barra: 10 })] })).exercises.find((e) => e.id === 'barra_pronada');
     assert.equal(target.targetRepsOrTime, '7–8 reps');
     assert.ok(ids(ctx({ genero: 'feminino' })).includes('barra_isometria'));
     const custom = { ...barA, customized: true };
     assert.deepEqual(ids(ctx({ tafHistory: [sim(1, '01/12/2026', { barra: 0 })] })).length > barA.exercises.length, true);
     assert.deepEqual(coach.adaptTemplate(custom, ctx()).exercises, custom.exercises);
+  });
+
+  const volume = templates.find((t) => t.id === 'forca_barra_volume');
+  const setsLog = (exerciseId, n, value) => ({
+    id: 1, exercises: [{ exerciseId, isTimed: false, sets: Array.from({ length: n }, (_, i) => ({ setNumber: i + 1, weightKg: 0, repsOrSeconds: value })) }],
+  });
+  const pick = (template, c, id) => coach.adaptTemplate(template, c).exercises.find((e) => e.id === id);
+  const week1 = cycleDate(0);
+
+  await test('ficha de fortalecimento para corrida não mudou', () => {
+    const run = templates.find((t) => t.id === 'fort_corrida');
+    assert.equal(
+      run.exercises.map((e) => `${e.id}:${e.sets}:${e.targetRepsOrTime}:${e.restSeconds}`).join('|'),
+      'soleo_sentado:3:12–15 reps:60|agachamento_bulgaro:3:8–10 reps / perna:90|terra_romeno:3:8–10 reps:90|gluteo_medio_stepdown:2:8–10 reps / lado:60|tibial_anterior:2:15–20 reps:45'
+    );
+  });
+
+  await test('ficha não repete exercício em nenhum nível, sexo ou semana', () => {
+    for (const template of templates)
+      for (const genero of ['masculino', 'feminino'])
+        for (const barra of [0, 1, 2, 3, 4, 5, 8, 11, 20, 40])
+          for (const week of [0, 1, 2, 3])
+            for (const readiness of ['NORMAL', 'CANSADO']) {
+              const c = ctx({ genero, readiness, date: cycleDate(week), tafHistory: [sim(1, '01/12/2026', { genero, barra })] });
+              const list = coach.adaptTemplate(template, c).exercises;
+              assert.equal(new Set(list.map((e) => e.id)).size, list.length, `${template.id} ${genero} ${barra}`);
+              assert.ok(list.every((e) => e.sets >= 1 && e.sets <= 7 && !/NaN|undefined/.test(e.targetRepsOrTime)));
+            }
+  });
+
+  await test('completar a faixa da barra faz a meta subir em qualquer nível', () => {
+    for (let max = 1; max <= 10; max++) {
+      const hist = [sim(1, '01/12/2026', { barra: max })];
+      const now = pick(barA, ctx({ date: week1, tafHistory: hist }), 'barra_pronada');
+      const top = coach.parseTargetRange(now.targetRepsOrTime).high;
+      const after = coach.trainingBarMax(ctx({ tafHistory: hist, strengthHistory: [setsLog('barra_pronada', now.sets, top)] }));
+      assert.ok(after > max, `máximo ${max}: ${now.targetRepsOrTime} → ${after}`);
+      assert.ok(top <= max + 1, `faixa acima do possível em ${max}`);
+    }
+  });
+
+  await test('abdominal usa o simulado e quem já tem folga só mantém', () => {
+    const c = (abdominal) => ctx({ date: week1, tafHistory: [sim(1, '01/12/2026', { abdominal })] });
+    assert.equal(pick(barA, c(40), 'abdominal_prf').targetRepsOrTime, '24–27 reps');
+    assert.equal(pick(volume, c(40), 'abdominal_ritmo').targetRepsOrTime, '21–23 reps em 30s');
+    assert.equal(pick(barA, c(70), 'abdominal_prf').sets, 2);
+    assert.equal(pick(barA, ctx({ date: week1 }), 'abdominal_prf').targetRepsOrTime, '15–25 reps');
+    assert.equal(pick(barA, ctx({ date: week1, tafHistory: [sim(1, '01/12/2026', { barra: 12 })] }), 'barra_pronada').sets, 3);
+  });
+
+  await test('meta automática não manda pôr carga na barra', () => {
+    const ex = pick(volume, ctx({ date: week1, tafHistory: [sim(1, '01/12/2026', { barra: 10 })] }), 'barra_pronada');
+    const tip = coach.strengthProgressionTip(ex, setsLog('barra_pronada', 5, 8).exercises);
+    assert.match(tip, /5–6 reps em todas as séries/);
+  });
+
+  await test('estudos: toda escolha tem fonte e a corrida fica de fora', () => {
+    const used = new Set();
+    for (const [id, info] of Object.entries(evidence.TEMPLATE_EVIDENCE)) {
+      assert.ok(templates.some((t) => t.id === id), id);
+      for (const c of info.choices) {
+        assert.ok(c.studies.length > 0, c.what);
+        for (const key of c.studies) { assert.ok(evidence.STUDIES[key], key); used.add(key); }
+      }
+    }
+    assert.deepEqual(Object.keys(evidence.STUDIES).filter((k) => !used.has(k)), []);
+    assert.ok(Object.values(evidence.STUDIES).every((s) => /^\d{8}$/.test(s.pmid)));
+    assert.equal(evidence.TEMPLATE_EVIDENCE.fort_corrida, undefined);
+  });
+
+  await test('fichas da versão anterior são atualizadas; editadas ficam', () => {
+    const old = JSON.parse(readFileSync('scripts/fixtures/fichas-v2.json', 'utf8'));
+    const fresh = strength.refreshTemplates(old);
+    assert.deepEqual(fresh.map((t) => t.title), templates.map((t) => t.title));
+    assert.ok(fresh.every((t) => !t.customized));
+    const mine = strength.refreshTemplates([{ ...old[0], customized: true, title: 'Minha' }, ...old.slice(1)]);
+    assert.equal(mine[0].title, 'Minha');
+    assert.equal(mine[0].exercises.length, old[0].exercises.length);
+  });
+
+  await test('treino cabe em cerca de uma hora', () => {
+    for (const t of templates)
+      for (const barra of [0, 3, 8]) {
+        const min = planner.estimateStrengthMinutes(coach.adaptTemplate(t, ctx({ date: week1, tafHistory: [sim(1, '01/12/2026', { barra })] })));
+        assert.ok(min <= 65, `${t.id} com barra ${barra}: ${min} min`);
+      }
   });
 
   await test('semana leve e dia cansado reduzem séries', () => {

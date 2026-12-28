@@ -32,7 +32,7 @@ const GUIDES_LIST: ExerciseGuide[] = [
     setup: 'Mesma posição da prova: mãos nos ombros opostos, joelhos a 90° e pés presos.',
     steps: [
       'Marque 30 segundos no relógio e conte só as repetições válidas.',
-      'Busque metade da sua meta de 1 minuto, mais 1 ou 2 repetições.',
+      'Siga a faixa da ficha: ela usa metade do seu último teste de 1 minuto, um pouco mais rápido.',
       'Repita o mesmo número em todas as séries.',
     ],
     commonMistakes: ['Perder a amplitude para ganhar velocidade.', 'Cair muito de ritmo da 1ª para a última série.'],
@@ -478,6 +478,95 @@ const GUIDES_LIST: ExerciseGuide[] = [
     commonMistakes: [
       'Começar direto pelo tornozelo se ainda sente desconforto na virilha (use o joelho apoiado primeiro).',
       'Deixar o quadril cair ou girar para trás.',
+    ],
+  },
+
+  // 5. Exercícios incluídos na reforma baseada em estudos
+  {
+    exerciseId: 'rosca_punho',
+    title: 'Rosca de Punho e Inversa',
+    muscles: 'Flexores e extensores do antebraço · Pegada para a barra',
+    youtubeQuery: 'rosca de punho e rosca inversa antebraco execucao',
+    youtubeShortsQuery: 'rosca de punho antebraco #shorts',
+    setup: 'Sentado, antebraço apoiado na coxa ou no banco, punho para fora e um halter leve na mão.',
+    steps: [
+      'Com a palma para cima, desça o halter até abrir a mão e feche subindo o punho.',
+      'Complete as repetições, vire a palma para baixo e faça o mesmo número. Troque de lado.',
+      'Aumente a carga quando fizer 12 repetições nas duas posições, em todas as séries.',
+    ],
+    commonMistakes: [
+      'Tirar o antebraço do apoio para ajudar.',
+      'Usar carga que cause dor no cotovelo ou no punho.',
+    ],
+  },
+  {
+    exerciseId: 'caminhada_fazendeiro',
+    title: 'Caminhada do Fazendeiro',
+    muscles: 'Antebraço, trapézio e core',
+    youtubeQuery: 'caminhada do fazendeiro farmer walk execucao',
+    youtubeShortsQuery: 'farmer walk execucao #shorts',
+    setup: 'Um halter ou galão pesado em cada mão e um corredor livre de 10 a 20 metros.',
+    steps: [
+      'Pegue as cargas com a coluna reta, como em um levantamento terra.',
+      'Ande com passos curtos, ombros baixos e tronco parado pelo tempo da ficha.',
+      'Apoie as cargas no chão antes de a pegada abrir.',
+    ],
+    commonMistakes: [
+      'Encolher os ombros.',
+      'Inclinar o tronco para um dos lados.',
+    ],
+  },
+  {
+    exerciseId: 'prancha_lateral',
+    title: 'Prancha Lateral',
+    muscles: 'Oblíquos, glúteo médio e estabilizadores da coluna',
+    youtubeQuery: 'prancha lateral execucao correta',
+    youtubeShortsQuery: 'prancha lateral #shorts',
+    setup: 'Deitado de lado, cotovelo embaixo do ombro e pés empilhados. Apoie os joelhos se ainda não segura 20 segundos.',
+    steps: [
+      'Suba o quadril até alinhar ombro, quadril e tornozelo.',
+      'Segure respirando normalmente pelo tempo da ficha.',
+      'Desça devagar e troque de lado.',
+    ],
+    commonMistakes: [
+      'Deixar o quadril cair ou girar para trás.',
+      'Afundar o ombro de apoio.',
+    ],
+  },
+  {
+    exerciseId: 'agachamento_forca',
+    title: 'Agachamento (Barra ou Halteres)',
+    muscles: 'Quadríceps, glúteos e core · Força para saltar e frear',
+    youtubeQuery: 'agachamento livre execucao correta',
+    youtubeShortsQuery: 'agachamento livre execucao #shorts',
+    setup: 'Pés na largura dos ombros, pontas levemente para fora e abdômen firme. Com pouca prática, comece com um halter junto ao peito.',
+    steps: [
+      'Desça em 2 a 3 segundos até a coxa ficar perto da paralela, com os calcanhares no chão.',
+      'Suba o mais rápido que conseguir, mantendo o controle.',
+      'Pare com 2 repetições na reserva e suba a carga quando fizer 6 em todas as séries.',
+    ],
+    commonMistakes: [
+      'Deixar os joelhos caírem para dentro.',
+      'Tirar os calcanhares do chão ou arredondar a lombar.',
+    ],
+  },
+  {
+    exerciseId: 'frenagem_corrida',
+    title: 'Arrancada + Frenagem (9 m)',
+    muscles: 'Quadríceps, glúteos e controle do tronco · Chegada na linha do shuttle',
+    youtubeQuery: 'treino de desaceleracao frenagem corrida execucao',
+    youtubeShortsQuery: 'treino de desaceleracao #shorts',
+    setup: 'Marque 9 metros em piso seco e aderente, com espaço livre depois da marca.',
+    steps: [
+      'Acelere forte até a marca.',
+      'Baixe o quadril e pare em até 3 passos curtos, com o pé inteiro no chão.',
+      'Segure 1 segundo na posição baixa. Volte andando e repita.',
+      'Nas primeiras semanas, acelere a 80% e só depois vá ao máximo.',
+    ],
+    commonMistakes: [
+      'Frear com a perna esticada.',
+      'Deixar o joelho cair para dentro.',
+      'Fazer em piso liso ou molhado.',
     ],
   },
 ];

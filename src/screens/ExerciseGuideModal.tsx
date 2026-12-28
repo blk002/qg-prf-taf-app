@@ -79,7 +79,7 @@ export function ExerciseGuideModal({
               </span>
               <span className="text-sm font-semibold">Assistir execução no YouTube</span>
               <span className="text-[11px] font-mono text-[#A1A1AA]">
-                Abre a busca direta deste exercício personalizado
+                Abre a busca deste exercício
               </span>
             </a>
           )}

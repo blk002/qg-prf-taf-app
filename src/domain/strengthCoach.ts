@@ -21,8 +21,8 @@ export function strengthCycleWeek(date: Date): number {
 export const CYCLE_LABELS = [
   'Semana 1 do ciclo: base',
   'Semana 2 do ciclo: tente +1 rep por série',
-  'Semana 3 do ciclo: +1 série nos dois primeiros exercícios',
-  'Semana 4 do ciclo: mais leve, para recuperar',
+  'Semana 3 do ciclo: +1 série nos dois exercícios principais',
+  'Semana 4 do ciclo: menos séries, com a mesma qualidade',
 ];
 
 export interface StrengthContext {
@@ -54,8 +54,59 @@ export function currentBarMax(ctx: StrengthContext): number | null {
   return Math.max(sim ?? 0, logged ?? 0);
 }
 
-function barExercises(base: ExerciseTemplate, ctx: StrengthContext, isVolumeDay: boolean): ExerciseTemplate[] {
+/** Fração do máximo usada no dia principal; serve também para estimar o máximo novo. */
+const BAR_HEAVY = 0.7;
+const BAR_EASY = 0.5;
+const ABS_VOLUME = 0.6;
+
+/** Acima disto a prova já vale 5,0 com folga: a ficha só mantém. */
+const BAR_KEEP = { masculino: 11, feminino: 33 };
+const ABS_KEEP = { masculino: 63, feminino: 50 };
+
+/**
+ * Máximo que as séries completas indicam: quem faz todas as séries de uma faixa
+ * calculada como fração do máximo já tem um máximo maior que o registrado.
+ */
+function impliedMax(logs: ExerciseLog[], fraction: number, minSets: number): number {
+  return logs.slice(0, 4).reduce((best, l) => {
+    const reps = l.sets.map((s) => s.repsOrSeconds).filter((r) => r > 0);
+    return reps.length >= minSets ? Math.max(best, Math.round(Math.min(...reps) / fraction)) : best;
+  }, 0);
+}
+
+export function trainingBarMax(ctx: StrengthContext): number | null {
+  const id = ctx.genero === 'feminino' ? 'barra_isometria' : 'barra_pronada';
+  const implied = impliedMax(exerciseLogs(ctx.strengthHistory, id), BAR_HEAVY, 4);
   const max = currentBarMax(ctx);
+  return max === null ? implied || null : Math.max(max, implied);
+}
+
+/** Máximo de abdominais em 1 min: último simulado ou o que as séries já indicam. */
+export function trainingAbsMax(ctx: StrengthContext): number | null {
+  const female = ctx.genero === 'feminino';
+  const sims = sortSimulados(ctx.tafHistory).filter(
+    (s) => (s.genero === 'feminino') === female && !(s.naoRealizadas ?? []).includes('Abdominal') && s.abdominal > 0
+  );
+  const sim = sims[sims.length - 1]?.abdominal ?? 0;
+  if (!sim) return null;
+  return Math.max(sim, impliedMax(exerciseLogs(ctx.strengthHistory, 'abdominal_prf'), ABS_VOLUME, 3));
+}
+
+const ASSISTED = {
+  id: 'barra_assistida',
+  name: 'Barra Assistida (Elástico)',
+  cue: 'Use o elástico mais leve que permita todas as repetições com o queixo acima da barra.',
+};
+const NEGATIVE = {
+  id: 'barra_negativa',
+  name: 'Barra Negativa',
+  targetRepsOrTime: '3–5 reps',
+  cue: 'Suba com apoio de um banco e desça em 5 segundos, até esticar os braços.',
+};
+
+function barExercises(base: ExerciseTemplate, ctx: StrengthContext, isVolumeDay: boolean): ExerciseTemplate[] {
+  const max = trainingBarMax(ctx);
+  const fraction = isVolumeDay ? BAR_EASY : BAR_HEAVY;
   if (ctx.genero === 'feminino') {
     const hold: ExerciseTemplate = {
       ...base,
@@ -64,61 +115,98 @@ function barExercises(base: ExerciseTemplate, ctx: StrengthContext, isVolumeDay:
       isTimed: true,
       cue: 'Queixo acima da barra sem encostar, cotovelos totalmente dobrados e corpo na vertical.',
     };
+    // A prova é isométrica no alto; a barra com elástico dá força no resto do movimento.
+    const assisted = { ...base, ...ASSISTED, sets: 3, targetRepsOrTime: '5–8 reps', restSeconds: 90 };
     if (max === null || max < 5) {
       return [
-        { ...hold, sets: 4, targetRepsOrTime: '3–8s (suba com apoio de um banco)' },
-        { ...base, id: 'barra_negativa', name: 'Barra Negativa', sets: 3, targetRepsOrTime: '3–5 reps', cue: 'Suba com apoio e desça em 5 segundos.' },
+        { ...hold, sets: 4, targetRepsOrTime: '3–8s', cue: 'Suba com apoio de um banco e segure com o queixo acima da barra, sem encostar.' },
+        isVolumeDay ? { ...assisted, sets: 2 } : assisted,
+        ...(isVolumeDay ? [] : [{ ...base, ...NEGATIVE, sets: 2, restSeconds: 90 }]),
       ];
     }
-    const seconds = Math.max(4, Math.round(max * (isVolumeDay ? 0.5 : 0.7)));
-    return [{ ...hold, sets: isVolumeDay ? 4 : 5, targetRepsOrTime: `${seconds}–${seconds + 3}s` }];
+    const seconds = Math.max(4, Math.round(max * fraction));
+    const keep = max >= BAR_KEEP.feminino;
+    return [
+      { ...hold, sets: keep ? 3 : isVolumeDay ? 4 : 5, targetRepsOrTime: `${seconds}–${seconds + 3}s` },
+      ...(isVolumeDay || keep ? [] : [{ ...assisted, sets: 2 }]),
+    ];
   }
   if (max === null) {
     return [{ ...base, targetRepsOrTime: isVolumeDay ? 'Metade do seu máximo' : 'Pare com 2 reps na reserva' }];
   }
   if (max < 1) {
     return [
-      { ...base, id: 'barra_negativa', name: 'Barra Negativa', sets: isVolumeDay ? 3 : 4, targetRepsOrTime: '3–5 reps', cue: 'Suba com apoio de um banco e desça em 5 segundos, até esticar os braços.' },
-      { ...base, id: 'barra_assistida', name: 'Barra Assistida (Elástico)', sets: 3, targetRepsOrTime: '5–8 reps', cue: 'Use o elástico mais leve que permita todas as repetições com o queixo acima da barra.' },
+      { ...base, ...ASSISTED, sets: isVolumeDay ? 3 : 4, targetRepsOrTime: '5–8 reps', restSeconds: 90 },
+      { ...base, ...NEGATIVE, sets: isVolumeDay ? 2 : 3, restSeconds: 90 },
     ];
   }
   if (max < 5) {
-    const reps = Math.max(1, Math.round(max * (isVolumeDay ? 0.5 : 0.6)));
+    const reps = Math.max(1, Math.round(max * fraction));
     return [
-      { ...base, sets: isVolumeDay ? 5 : 6, targetRepsOrTime: `${reps} reps` },
-      ...(isVolumeDay
-        ? []
-        : [{ ...base, id: 'barra_negativa', name: 'Barra Negativa', sets: 2, targetRepsOrTime: '3–5 reps', cue: 'Suba com apoio e desça em 5 segundos.' }]),
+      { ...base, sets: isVolumeDay ? 5 : 6, targetRepsOrTime: isVolumeDay ? `${reps} reps` : `${reps}–${reps + 1} reps` },
+      ...(isVolumeDay ? [] : [{ ...base, ...ASSISTED, sets: 2, targetRepsOrTime: '6–8 reps', restSeconds: 90 }]),
     ];
   }
-  const low = Math.max(3, Math.round(max * (isVolumeDay ? 0.5 : 0.7)));
-  return [{ ...base, sets: isVolumeDay ? 4 : 5, targetRepsOrTime: `${low}–${low + 1} reps` }];
+  const low = Math.max(3, Math.round(max * fraction));
+  const sets = max >= BAR_KEEP.masculino ? 3 : isVolumeDay ? 4 : 5;
+  return [{ ...base, sets, targetRepsOrTime: `${low}–${low + 1} reps` }];
+}
+
+function absExercise(base: ExerciseTemplate, ctx: StrengthContext): ExerciseTemplate {
+  const max = trainingAbsMax(ctx);
+  if (max === null) return base;
+  const sets = max >= ABS_KEEP[ctx.genero] ? Math.min(2, base.sets) : base.sets;
+  if (base.id === 'abdominal_ritmo') {
+    // Metade do máximo de 1 min, um pouco mais rápido.
+    const low = Math.max(4, Math.round(max / 2) + 1);
+    return { ...base, sets, targetRepsOrTime: `${low}–${low + 2} reps em 30s` };
+  }
+  const low = Math.max(5, Math.round(max * ABS_VOLUME));
+  return { ...base, sets, targetRepsOrTime: `${low}–${low + 3} reps` };
+}
+
+/** Os dois exercícios que ganham série na semana 3. */
+function mainExerciseIds(templateId: string, exercises: ExerciseTemplate[]): string[] {
+  const bar = exercises.find((e) => e.id.startsWith('barra_'))?.id ?? '';
+  switch (templateId) {
+    case 'forca_barra_core':
+      return [bar, 'abdominal_prf'];
+    case 'forca_barra_volume':
+      return [bar, 'abdominal_ritmo'];
+    default:
+      return exercises.slice(0, 2).map((e) => e.id);
+  }
 }
 
 /**
- * Ajusta a ficha padrão ao atleta: nível na barra, sexo, semana do ciclo e energia do dia.
+ * Ajusta a ficha padrão ao atleta: nível na barra e no abdominal, sexo, semana do ciclo e energia do dia.
  * Fichas personalizadas só recebem o corte de séries quando o dia é "Cansado".
  */
 export function adaptTemplate(template: WorkoutTemplate, ctx: StrengthContext): WorkoutTemplate {
   const cycle = strengthCycleWeek(ctx.date);
   const tired = ctx.readiness === 'CANSADO';
   const custom = Boolean(template.customized);
-  const exercises = template.exercises.flatMap((ex) =>
-    !custom && ex.id === 'barra_pronada'
-      ? barExercises(ex, ctx, template.id === 'forca_barra_volume')
-      : [ex]
-  );
+  const exercises = template.exercises.flatMap((ex) => {
+    if (custom) return [ex];
+    if (ex.id === 'barra_pronada') return barExercises(ex, ctx, template.id === 'forca_barra_volume');
+    if (ex.id === 'abdominal_prf' || ex.id === 'abdominal_ritmo') return [absExercise(ex, ctx)];
+    return [ex];
+  });
+  const main = custom ? [] : mainExerciseIds(template.id, exercises);
   return {
     ...template,
-    exercises: exercises.map((ex, index) => {
+    exercises: exercises.map((ex) => {
       let sets = ex.sets;
-      if (!custom && cycle === 2 && index < 2 && !tired) sets += 1;
+      if (cycle === 2 && main.includes(ex.id) && !tired) sets += 1;
       if (!custom && cycle === 3) sets -= 1;
       if (tired) sets -= 1;
       return { ...ex, sets: ex.sets <= 2 ? Math.max(1, Math.min(ex.sets, sets)) : Math.max(2, sets) };
     }),
   };
 }
+
+/** Exercícios cuja faixa o próprio app recalcula pelo máximo do atleta. */
+const AUTO_RANGE_IDS = new Set(['barra_pronada', 'barra_isometria', 'abdominal_prf', 'abdominal_ritmo']);
 
 export function parseTargetRange(target?: string): { low: number; high: number } | null {
   const m = /(\d+)(?:\s*[–-]\s*(\d+))?\s*(?:reps|s\b)/i.exec(target ?? '');
@@ -150,6 +238,10 @@ export function strengthProgressionTip(exercise: ExerciseTemplate, logs: Exercis
   if (isLowerBetter(exercise)) {
     const best = Math.min(...logs.slice(0, 4).flatMap((l) => l.sets).filter((s) => s.repsOrSeconds > 0).map((s) => s.repsOrSeconds));
     return `Meta: baixar de ${best.toFixed(2).replace('.', ',')} s (melhor recente).`;
+  }
+
+  if (AUTO_RANGE_IDS.has(exercise.id) && range && last.every((s) => s.weightKg <= 0)) {
+    return `Meta: ${exercise.targetRepsOrTime} em todas as séries, parando antes da falha. A faixa acompanha a sua evolução.`;
   }
 
   const top = heaviestSet(last);

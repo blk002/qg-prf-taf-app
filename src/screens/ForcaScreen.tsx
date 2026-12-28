@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import barStrengthImg from '../assets/images/prf_bar_strength.webp';
 import { askConfirm, showToast } from '../components/Dialogs';
+import { EvidencePanel } from '../components/EvidencePanel';
 import { FormError, Sheet } from '../components/Sheet';
 import { ActionButton, MetadataLine } from '../components/UiKit';
 import { CYCLE_LABELS, sessionTotalReps, strengthCycleWeek } from '../domain/strengthCoach';
@@ -325,7 +326,7 @@ export function ForcaScreen({
                 )}
                 {!activeTemplate.customized && (
                   <p className="text-xs text-[#6B6B76] dark:text-[#8A8A96] pt-1">
-                    {CYCLE_LABELS[strengthCycleWeek(new Date())]}. Séries ajustadas à sua barra e à energia de hoje.
+                    {CYCLE_LABELS[strengthCycleWeek(new Date())]}. Metas ajustadas à sua barra, ao seu abdominal e à energia de hoje.
                   </p>
                 )}
                 {activeTemplate.recommendedScheduleHint && (
@@ -412,6 +413,7 @@ export function ForcaScreen({
                 </div>
               ))}
             </div>
+            {!activeTemplate.customized && <EvidencePanel key={activeTemplate.id} templateId={activeTemplate.id} />}
           </section>
         )}
       </div>

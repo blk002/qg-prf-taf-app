@@ -682,7 +682,7 @@ export function HojeScreen({
                 </div>
                 {!linkedPreview.customized && (
                   <p className="text-xs text-[#6B6B76] dark:text-[#8A8A96]">
-                    {CYCLE_LABELS[strengthCycleWeek(new Date())]}. Séries ajustadas à sua barra e à energia de hoje.
+                    {CYCLE_LABELS[strengthCycleWeek(new Date())]}. Metas ajustadas à sua barra, ao seu abdominal e à energia de hoje.
                   </p>
                 )}
                 <div className="divide-y divide-[#E4E0D7] dark:divide-[#202028]">

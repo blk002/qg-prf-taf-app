@@ -31,6 +31,11 @@ Edital PRF nº 1/2021: mínimo de 2,0 em cada prova e 15 pontos no total (média
 
 ---
 
+## Fichas de força
+As fichas de barra, abdominal, impulsão e shuttle seguem os estudos listados em `src/domain/trainingEvidence.ts`, com link do PubMed e limites de cada um. Na aba **Treinos**, abra **Por que esta ficha é assim** para ler. O ajuste por nível fica em `src/domain/strengthCoach.ts`.
+
+---
+
 ## Sincronização com o QG da PRF (Supabase)
 - O app usa as mesmas RPCs seguras (`get_taf_sync_payload` e `sync_taf_payload` em `supabase/taf_sync_rpc.sql`) já instaladas no Supabase do QG.
 - Os treinos planejados e concluídos (corrida Jack Daniels + força estilo Lyfta) são sincronizados automaticamente na aba **Rotina de Vida** do site e os simulados aparecem na aba **Treino TAF**.

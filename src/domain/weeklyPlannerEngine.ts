@@ -346,7 +346,7 @@ export function buildWeeklyPlan(
     barDays += 1;
     strengthAssignments[dayKey] =
       barDays === 1
-        ? strengthSlot(dayKey, 'forca_barra_core', 'Dia principal de barra, com as pernas descansando entre as corridas.')
+        ? strengthSlot(dayKey, 'forca_barra_core', 'Dia principal de barra. Os poucos saltos mantêm a técnica sem cansar as pernas.')
         : strengthSlot(dayKey, 'forca_barra_volume', 'Segundo estímulo de barra e abdominal da semana, sem cansar as pernas.');
   });
 
