@@ -1,6 +1,7 @@
 import { Component, StrictMode, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { App } from './App';
+import { keepFocusedFieldVisible } from './data/keyboard';
 import { isNative, saveTextFile } from './data/native';
 // Fontes no pacote: o app abre igual sem internet.
 import '@fontsource/barlow-condensed/latin-600.css';
@@ -69,6 +70,8 @@ if ('serviceWorker' in navigator) {
     });
   }
 }
+
+keepFocusedFieldVisible();
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
